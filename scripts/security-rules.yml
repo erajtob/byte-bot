@@ -1,0 +1,16 @@
+# Locally reviewed rules; no registry fetch or source upload.
+rules:
+  - id: telegram-shell-execution
+    languages: [python]
+    message: Shell execution violates the observational boundary; review locally.
+    severity: ERROR
+    pattern-either:
+      - pattern: subprocess.$FUNC(..., shell=True, ...)
+      - pattern: os.system(...)
+  - id: unsafe-pickle-input
+    languages: [python]
+    message: Pickle can execute input; use a bounded data format.
+    severity: ERROR
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)

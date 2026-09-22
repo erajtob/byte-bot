@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" role="img" aria-labelledby="title desc">
+<title id="title">Synthetic byte-bot Telegram preview</title>
+<desc id="desc">A synthetic private Telegram status showing one running OpenCode session and navigation buttons.</desc>
+<rect width="900" height="560" rx="28" fill="#0B1220"/>
+<text x="44" y="54" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="start">Telegram · synthetic preview</text>
+<rect x="44" y="82" width="620" height="178" rx="24" fill="#172033" stroke="#172033" stroke-width="2"/>
+<text x="72" y="120" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="start">🐾 Byte · cached 2s ago</text>
+<text x="72" y="158" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="20" font-weight="700" text-anchor="start">Project Atlas · agents</text>
+<text x="72" y="194" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" font-weight="400" text-anchor="start">🟢 OpenCode session 1 · RUNNING · FRESH</text>
+<text x="96" y="228" fill="#67E8F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="start">↳ reading files · RUNNING</text>
+<rect x="44" y="278" width="296" height="58" rx="12" fill="#1D2B3A" stroke="#334155" stroke-width="2"/>
+<rect x="350" y="278" width="314" height="58" rx="12" fill="#1D2B3A" stroke="#334155" stroke-width="2"/>
+<rect x="44" y="346" width="296" height="58" rx="12" fill="#1D2B3A" stroke="#334155" stroke-width="2"/>
+<rect x="350" y="346" width="314" height="58" rx="12" fill="#1D2B3A" stroke="#334155" stroke-width="2"/>
+<rect x="44" y="414" width="620" height="58" rx="12" fill="#1D2B3A" stroke="#334155" stroke-width="2"/>
+<text x="192" y="316" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="middle">📊 Status</text>
+<text x="507" y="316" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="middle">🤖 Agents</text>
+<text x="192" y="384" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="middle">🚨 Blockers</text>
+<text x="507" y="384" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="middle">🧪 Checks</text>
+<text x="354" y="452" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="middle">🔄 Refresh</text>
+<text x="708" y="116" fill="#A78BFA" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="25" font-weight="700" text-anchor="middle">/\_/\</text>
+<text x="708" y="150" fill="#A78BFA" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="25" font-weight="700" text-anchor="middle">( o.o )</text>
+<text x="708" y="184" fill="#A78BFA" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="25" font-weight="700" text-anchor="middle">&gt; ^ &lt;</text>
+<text x="708" y="232" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="start">Status only.</text>
+<text x="708" y="259" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="400" text-anchor="start">No remote shell.</text>
+<text x="44" y="524" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="16" font-weight="400" text-anchor="start">Synthetic data · no real chat, user, token, session, or credential data</text>
+</svg>
