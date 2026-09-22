@@ -1,5 +1,4 @@
 name: Security checks
-# Public workflow registration bootstrap.
 
 on:
   push:
