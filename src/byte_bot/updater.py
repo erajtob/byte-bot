@@ -51,6 +51,31 @@ def _is_executable(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
+def find_launcher(argv0: str | None = None) -> Path:
+    """Find the actual byte-bot launcher path without resolving its uv-tool symlink."""
+
+    raw = argv0 or PROJECT
+    candidate = Path(raw).expanduser()
+    if candidate.name == PROJECT:
+        if candidate.is_absolute() or candidate.parent != Path("."):
+            absolute = candidate.absolute()
+            if _is_executable(absolute):
+                return absolute
+        found = shutil.which(raw)
+        if found:
+            launcher = Path(found).absolute()
+            if launcher.name == PROJECT and _is_executable(launcher):
+                return launcher
+
+    found = shutil.which(PROJECT)
+    if found:
+        launcher = Path(found).absolute()
+        if launcher.name == PROJECT and _is_executable(launcher):
+            return launcher
+
+    raise UpdateError("cannot resolve the running byte-bot launcher")
+
+
 def find_uv(executable: Path) -> Path:
     """Find the user-local uv that manages Byte without executing project content."""
 
@@ -152,18 +177,22 @@ def _active_service() -> bool:
 
 def update_byte(
     *,
-    executable: Path,
+    launcher: Path,
     prefix: Path,
     before_version: str,
 ) -> UpdateResult:
     """Upgrade an installed Byte uv tool from official PyPI and verify the result."""
 
-    executable = executable.resolve(strict=False)
+    launcher = launcher.absolute()
+    if launcher.name != PROJECT or not _is_executable(launcher):
+        raise UpdateError("cannot resolve the running byte-bot launcher")
+    executable = launcher.resolve(strict=False)
     if not _is_executable(executable):
         raise UpdateError("cannot resolve the running byte-bot executable")
 
     uv = find_uv(executable)
     env = _clean_update_env()
+    env["UV_TOOL_BIN_DIR"] = str(launcher.parent.resolve(strict=False))
     _require_uv_tool_install(uv, prefix=prefix, env=env)
 
     service_was_active = _active_service()
@@ -196,7 +225,9 @@ def update_byte(
                 detail = detail[:500] + "…"
             suffix = f": {detail}" if detail else ""
             raise UpdateError(f"uv could not update Byte{suffix}")
-        after_version = _read_installed_version(executable, env=env)
+        if not _is_executable(launcher):
+            raise UpdateError("Byte update removed its launcher")
+        after_version = _read_installed_version(launcher, env=env)
     except UpdateError as exc:
         update_error = exc
 

@@ -62,7 +62,7 @@ class UpdaterTests(unittest.TestCase):
                 ),
             ):
                 updater.update_byte(
-                    executable=executable,
+                    launcher=executable,
                     prefix=source_prefix,
                     before_version="0.1.0",
                 )
@@ -93,6 +93,7 @@ class UpdaterTests(unittest.TestCase):
                 "UV_DEFAULT_INDEX": "https://example.invalid/default",
                 "UV_FIND_LINKS": "https://example.invalid/wheels",
                 "UV_INSECURE_HOST": "example.invalid",
+                "UV_TOOL_BIN_DIR": "/tmp/hostile-bin",
             }
             with (
                 patch.dict(os.environ, hostile, clear=False),
@@ -102,7 +103,7 @@ class UpdaterTests(unittest.TestCase):
                 patch.object(updater, "start_service") as start,
             ):
                 result = updater.update_byte(
-                    executable=executable,
+                    launcher=executable,
                     prefix=prefix,
                     before_version="0.1.0",
                 )
@@ -125,7 +126,61 @@ class UpdaterTests(unittest.TestCase):
             )
             self.assertEqual(install_argv[-1], "byte-bot")
             for key in hostile:
-                self.assertNotIn(key, install_env)
+                if key != "UV_TOOL_BIN_DIR":
+                    self.assertNotIn(key, install_env)
+            self.assertEqual(
+                install_env["UV_TOOL_BIN_DIR"],
+                str(executable.parent.resolve()),
+            )
+
+    def test_symlink_launcher_preserves_custom_bin_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "tools"
+            prefix = tools / "byte-bot"
+            target = prefix / "bin" / "byte-bot"
+            target.parent.mkdir(parents=True)
+            target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            target.chmod(0o755)
+            custom_bin = root / "custom-bin"
+            custom_bin.mkdir()
+            launcher = custom_bin / "byte-bot"
+            launcher.symlink_to(target)
+            uv = root / "uv"
+            uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            uv.chmod(0o755)
+            calls: list[tuple[list[str], dict[str, str]]] = []
+
+            def fake_run(argv, *, env, timeout=updater.UPDATE_TIMEOUT_SECONDS):
+                del timeout
+                calls.append((argv, env))
+                if argv[1:4] == ["tool", "dir", "--no-config"]:
+                    return _completed(argv, stdout=str(tools) + "\n")
+                if argv[1:3] == ["tool", "install"]:
+                    return _completed(argv)
+                if argv == [str(launcher.absolute()), "--version"]:
+                    return _completed(argv, stdout="byte-bot 0.1.0\n")
+                raise AssertionError(argv)
+
+            with (
+                patch.object(updater, "find_uv", return_value=uv),
+                patch.object(updater, "_run", side_effect=fake_run),
+                patch.object(updater, "_active_service", return_value=False),
+            ):
+                result = updater.update_byte(
+                    launcher=launcher,
+                    prefix=prefix,
+                    before_version="0.1.0",
+                )
+
+            self.assertFalse(result.changed)
+            install_env = next(
+                env for argv, env in calls if argv[1:3] == ["tool", "install"]
+            )
+            self.assertEqual(
+                install_env["UV_TOOL_BIN_DIR"],
+                str(custom_bin.resolve()),
+            )
 
     def test_same_version_reports_no_change_without_service_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,7 +200,7 @@ class UpdaterTests(unittest.TestCase):
                 patch.object(updater, "_active_service", return_value=False),
             ):
                 result = updater.update_byte(
-                    executable=executable,
+                    launcher=executable,
                     prefix=prefix,
                     before_version="0.1.0",
                 )
@@ -172,7 +227,7 @@ class UpdaterTests(unittest.TestCase):
                 self.assertRaisesRegex(updater.UpdateError, "registry unavailable"),
             ):
                 updater.update_byte(
-                    executable=executable,
+                    launcher=executable,
                     prefix=prefix,
                     before_version="0.1.0",
                 )
