@@ -2,6 +2,12 @@
   <img src="docs/assets/byte-wordmark.svg" alt="byte-bot wordmark" width="760">
 </p>
 
+<p align="center">
+  <a href="https://github.com/erajtob/byte-bot/actions/workflows/ci.yml"><img src="https://github.com/erajtob/byte-bot/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://github.com/erajtob/byte-bot/actions/workflows/security.yml"><img src="https://github.com/erajtob/byte-bot/actions/workflows/security.yml/badge.svg?branch=main" alt="Security checks status"></a>
+  <a href="https://pypi.org/project/byte-bot/"><img src="https://img.shields.io/pypi/v/byte-bot.svg?label=PyPI" alt="PyPI version"></a>
+</p>
+
 # byte-bot
 
 **See what your coding agents are doing — and know when they need you.**
