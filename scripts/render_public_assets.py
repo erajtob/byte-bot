@@ -93,7 +93,7 @@ def wordmark_svg() -> str:
         svg_text(
             220,
             172,
-            "Local-first · read-only · Telegram optional",
+            "Local-first · read-only · Telegram (optional)",
             size=18,
             fill=INFO,
         ),

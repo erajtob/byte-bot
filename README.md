@@ -8,6 +8,10 @@
   <a href="https://pypi.org/project/byte-bot/"><img src="https://img.shields.io/pypi/v/byte-bot.svg?label=PyPI" alt="PyPI version"></a>
 </p>
 
+<p align="center">
+  <sub><a href="https://github.com/erajtob/byte-bot/actions/workflows/security.yml">Security suite: Gitleaks · Bandit · Semgrep · pip-audit · Trivy</a></sub>
+</p>
+
 # byte-bot
 
 **See what your coding agents are doing — and know when they need you.**
