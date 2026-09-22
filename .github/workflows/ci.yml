@@ -1,4 +1,5 @@
 name: CI
+# Public workflow registration bootstrap.
 
 on:
   push:
