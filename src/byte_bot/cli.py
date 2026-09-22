@@ -2264,13 +2264,13 @@ def _installed_version() -> str:
 
 
 def _self_update() -> int:
-    from byte_bot.updater import UpdateError, update_byte
+    from byte_bot.updater import UpdateError, find_launcher, update_byte
 
     before = _installed_version()
     try:
-        executable = resolve_console_executable(sys.argv[0])
+        launcher = find_launcher(sys.argv[0])
         result = update_byte(
-            executable=executable,
+            launcher=launcher,
             prefix=Path(sys.prefix),
             before_version=before,
         )

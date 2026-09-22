@@ -42,7 +42,7 @@ class CliTests(unittest.TestCase):
         output = io.StringIO()
         with (
             patch(
-                "byte_bot.cli.resolve_console_executable",
+                "byte_bot.updater.find_launcher",
                 return_value=Path("/home/test/.local/bin/byte-bot"),
             ),
             patch("byte_bot.cli._installed_version", return_value="0.1.0"),
@@ -65,7 +65,7 @@ class CliTests(unittest.TestCase):
         error = io.StringIO()
         with (
             patch(
-                "byte_bot.cli.resolve_console_executable",
+                "byte_bot.updater.find_launcher",
                 return_value=Path("/checkout/.venv/bin/byte-bot"),
             ),
             patch("byte_bot.cli._installed_version", return_value="0.1.0"),
