@@ -4,7 +4,7 @@
 
 No unreleased changes yet.
 
-## 0.1.3 - 2026-09-22
+## 0.1.4 - 2026-09-23
 
 OpenCode Web presence patch from first external WSL Beta feedback.
 
@@ -19,6 +19,11 @@ OpenCode Web presence patch from first external WSL Beta feedback.
 - verified against an official disposable OpenCode Web 1.18.32 server where an
   idle Web session is listed by `/api/session` but absent from
   `/api/session/active`.
+
+## 0.1.3 - 2026-09-23
+
+TestPyPI-only validation build superseded before production publication. It was
+not released on production PyPI or as a GitHub release.
 
 ## 0.1.2 - 2026-09-22
 
