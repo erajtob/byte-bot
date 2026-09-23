@@ -1,4 +1,4 @@
-"""Version-pinned, read-only OpenCode HTTP observation.
+"""Contract-checked, read-only OpenCode HTTP observation.
 
 Only an explicitly configured loopback origin is contacted. The adapter issues
 fixed read-only GET requests for server info, active-session identity and bounded
@@ -55,6 +55,8 @@ MAX_ACTIVITY_RESPONSE_BYTES = 128 * 1024
 MAX_SESSIONS = 100
 MAX_PASSWORD_BYTES = 4096
 INFO_PATH = "/api/info"
+GLOBAL_HEALTH_PATH = "/global/health"
+API_HEALTH_PATH = "/api/health"
 ACTIVE_PATH = "/api/session/active"
 SESSION_PATH_PREFIX = "/api/session/"
 PERMISSION_SUFFIX = "/permission"
@@ -292,7 +294,7 @@ def _route_allowed(path: str) -> bool:
         return False
     route = parsed.path
     query = parsed.query
-    if route in {INFO_PATH, ACTIVE_PATH}:
+    if route in {INFO_PATH, GLOBAL_HEALTH_PATH, API_HEALTH_PATH, ACTIVE_PATH}:
         return not query
     if not route.startswith(SESSION_PATH_PREFIX):
         return False
@@ -676,6 +678,62 @@ def _failure(
     )
 
 
+def _server_version(
+    *,
+    origin: str,
+    password: str | None,
+    timeout_seconds: float,
+    fetch_json: Callable[[str, str, str | None, float], Any],
+) -> str:
+    """Read the smallest compatible OpenCode health/version contract."""
+
+    fallback_codes = {"http_error", "malformed_response", "malformed_info"}
+    last_failure: _OpenCodeFailure | None = None
+    for path in (INFO_PATH, GLOBAL_HEALTH_PATH, API_HEALTH_PATH):
+        try:
+            payload = fetch_json(origin, path, password, timeout_seconds)
+        except _OpenCodeFailure as exc:
+            if exc.code not in fallback_codes:
+                raise
+            last_failure = exc
+            continue
+
+        if not isinstance(payload, dict):
+            last_failure = _OpenCodeFailure(
+                "malformed_info",
+                "OpenCode health/version shape is unsupported",
+            )
+            continue
+
+        if path != INFO_PATH:
+            healthy = payload.get("healthy")
+            if healthy is False:
+                raise _OpenCodeFailure(
+                    "unhealthy",
+                    "OpenCode server reported unhealthy",
+                )
+            if healthy is not True:
+                last_failure = _OpenCodeFailure(
+                    "malformed_info",
+                    "OpenCode health/version shape is unsupported",
+                )
+                continue
+
+        version = payload.get("version")
+        if _valid_version(version):
+            return version
+
+        last_failure = _OpenCodeFailure(
+            "malformed_info",
+            "OpenCode health/version shape is unsupported",
+        )
+
+    raise last_failure or _OpenCodeFailure(
+        "malformed_info",
+        "OpenCode health/version shape is unsupported",
+    )
+
+
 def observe_opencode(
     *,
     source_id: str,
@@ -692,10 +750,12 @@ def observe_opencode(
     try:
         origin = normalize_loopback_origin(base_url)
         password = _read_password(password_file)
-        info = fetch_json(origin, INFO_PATH, password, timeout_seconds)
-        if not isinstance(info, dict) or not _valid_version(info.get("version")):
-            raise _OpenCodeFailure("malformed_info", "OpenCode server info shape is unsupported")
-        version = info["version"]
+        version = _server_version(
+            origin=origin,
+            password=password,
+            timeout_seconds=timeout_seconds,
+            fetch_json=fetch_json,
+        )
         active = fetch_json(origin, ACTIVE_PATH, password, timeout_seconds)
         if not isinstance(active, dict) or "data" not in active:
             raise _OpenCodeFailure(
