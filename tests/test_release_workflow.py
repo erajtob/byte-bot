@@ -29,8 +29,8 @@ class ReleaseEvidenceTests(unittest.TestCase):
             output = root / "evidence"
             gh_output = root / "github-output"
             dist.mkdir()
-            wheel = dist / "byte_bot-0.1.2-py3-none-any.whl"
-            sdist = dist / "byte_bot-0.1.2.tar.gz"
+            wheel = dist / "byte_bot-0.1.3-py3-none-any.whl"
+            sdist = dist / "byte_bot-0.1.3.tar.gz"
             wheel.write_bytes(b"wheel")
             sdist.write_bytes(b"sdist")
 
@@ -54,13 +54,13 @@ class ReleaseEvidenceTests(unittest.TestCase):
 
             provenance = json.loads((output / "provenance.json").read_text(encoding="utf-8"))
             self.assertEqual(provenance["project"], "byte-bot")
-            self.assertEqual(provenance["version"], "0.1.2")
-            self.assertEqual(provenance["source_version"], "0.1.2")
+            self.assertEqual(provenance["version"], "0.1.3")
+            self.assertEqual(provenance["source_version"], "0.1.3")
             self.assertEqual(provenance["source_commit"], "a" * 40)
             self.assertEqual(provenance["source_ref"], "refs/heads/main")
             self.assertRegex(provenance["uv"], r"^uv \d")
             self.assertEqual(len(provenance["artifacts"]), 2)
-            self.assertEqual(gh_output.read_text(encoding="utf-8"), "version=0.1.2\n")
+            self.assertEqual(gh_output.read_text(encoding="utf-8"), "version=0.1.3\n")
 
     def test_tag_must_exactly_match_package_version(self) -> None:
         with (
@@ -69,20 +69,20 @@ class ReleaseEvidenceTests(unittest.TestCase):
                 {"GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "v9.9.9"},
                 clear=False,
             ),
-            self.assertRaisesRegex(RuntimeError, "expected v0.1.2"),
+            self.assertRaisesRegex(RuntimeError, "expected v0.1.3"),
         ):
-            release_evidence.validate_ref("0.1.2")
+            release_evidence.validate_ref("0.1.3")
 
     def test_extra_distribution_file_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dist = Path(tmp)
-            (dist / "byte_bot-0.1.2-py3-none-any.whl").write_bytes(b"wheel")
-            (dist / "byte_bot-0.1.2.tar.gz").write_bytes(b"sdist")
+            (dist / "byte_bot-0.1.3-py3-none-any.whl").write_bytes(b"wheel")
+            (dist / "byte_bot-0.1.3.tar.gz").write_bytes(b"sdist")
             (dist / ".gitignore").write_text("*\n", encoding="utf-8")
-            release_evidence.expected_artifacts(dist, "byte-bot", "0.1.2")
+            release_evidence.expected_artifacts(dist, "byte-bot", "0.1.3")
             (dist / "unexpected.zip").write_bytes(b"extra")
             with self.assertRaisesRegex(RuntimeError, "exactly the expected"):
-                release_evidence.expected_artifacts(dist, "byte-bot", "0.1.2")
+                release_evidence.expected_artifacts(dist, "byte-bot", "0.1.3")
 
 
 class ReleaseWorkflowTests(unittest.TestCase):

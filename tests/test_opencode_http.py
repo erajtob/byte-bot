@@ -21,6 +21,7 @@ from byte_bot.adapters.opencode_http import (
     MAX_RESPONSE_BYTES,
     MESSAGE_SUFFIX,
     PERMISSION_SUFFIX,
+    SESSION_LIST_PATH,
     OpenCodeObservation,
     _http_get_json,
     _OpenCodeFailure,
@@ -287,6 +288,123 @@ class OpenCodeAdapterTests(unittest.TestCase):
 
         self.assertEqual(paths, [INFO_PATH, GLOBAL_HEALTH_PATH, ACTIVE_PATH])
         self.assertEqual(result.version, "1.18.32")
+        self.assertEqual(result.health.status, SourceStatus.OK)
+        self.assertFalse(result.errors)
+
+    def test_idle_web_session_is_visible_without_retaining_title(self) -> None:
+        paths: list[str] = []
+        private_title = "SECRET user session title"
+        listed = session_metadata(directory="/workspace/alpha")["data"]
+        assert isinstance(listed, dict)
+        listed["title"] = private_title
+
+        def fetch(
+            origin: str,
+            path: str,
+            password: str | None,
+            timeout: float,
+        ) -> object:
+            del origin, password, timeout
+            paths.append(path)
+            if path == INFO_PATH:
+                return {"version": "1.18.32"}
+            if path == ACTIVE_PATH:
+                return {"data": {}}
+            if path == SESSION_LIST_PATH:
+                return {
+                    "data": [listed],
+                    "cursor": {"previous": None, "next": None},
+                }
+            self.fail(f"unexpected route: {path}")
+
+        result = observe_opencode(
+            source_id="open-main",
+            base_url=ORIGIN,
+            now=T0,
+            project_roots=(("alpha", "/workspace/alpha"),),
+            fetch_json=fetch,
+        )
+
+        self.assertEqual(paths, [INFO_PATH, ACTIVE_PATH, SESSION_LIST_PATH])
+        self.assertEqual(len(result.sessions), 1)
+        session = result.sessions[0]
+        self.assertEqual(session.native_id, SESSION_ID)
+        self.assertEqual(session.project_id, "alpha")
+        self.assertEqual(session.lifecycle, Lifecycle.IDLE)
+        self.assertEqual(session.freshness, Freshness.FRESH)
+        self.assertIsNone(session.title)
+        self.assertEqual(session.model, "muse-spark-1.3-contributor-free")
+        self.assertIsNotNone(session.usage)
+        self.assertNotIn(private_title, repr(result))
+        self.assertEqual(result.health.status, SourceStatus.OK)
+        self.assertFalse(result.errors)
+
+    def test_idle_presence_ignores_archived_and_old_same_project_sessions(self) -> None:
+        newest_alpha = session_metadata(
+            "ses-new-alpha",
+            directory="/workspace/alpha",
+        )["data"]
+        older_alpha = session_metadata(
+            "ses-old-alpha",
+            directory="/workspace/alpha",
+        )["data"]
+        archived_beta = session_metadata(
+            "ses-archived-beta",
+            directory="/workspace/beta",
+        )["data"]
+        current_beta = session_metadata(
+            "ses-current-beta",
+            directory="/workspace/beta",
+        )["data"]
+        assert isinstance(archived_beta, dict)
+        assert isinstance(newest_alpha, dict)
+        assert isinstance(older_alpha, dict)
+        assert isinstance(current_beta, dict)
+        archived_time = archived_beta["time"]
+        assert isinstance(archived_time, dict)
+        archived_time["archived"] = 3
+
+        def fetch(
+            origin: str,
+            path: str,
+            password: str | None,
+            timeout: float,
+        ) -> object:
+            del origin, password, timeout
+            if path == INFO_PATH:
+                return {"version": "1.18.32"}
+            if path == ACTIVE_PATH:
+                return {"data": {}}
+            if path == SESSION_LIST_PATH:
+                return {
+                    "data": [
+                        newest_alpha,
+                        older_alpha,
+                        archived_beta,
+                        current_beta,
+                    ],
+                    "cursor": {"previous": None, "next": None},
+                }
+            self.fail(f"unexpected route: {path}")
+
+        result = observe_opencode(
+            source_id="open-main",
+            base_url=ORIGIN,
+            now=T0,
+            project_roots=(
+                ("alpha", "/workspace/alpha"),
+                ("beta", "/workspace/beta"),
+            ),
+            fetch_json=fetch,
+        )
+
+        self.assertEqual(
+            [(item.native_id, item.project_id, item.lifecycle) for item in result.sessions],
+            [
+                ("ses-new-alpha", "alpha", Lifecycle.IDLE),
+                ("ses-current-beta", "beta", Lifecycle.IDLE),
+            ],
+        )
         self.assertEqual(result.health.status, SourceStatus.OK)
         self.assertFalse(result.errors)
 
