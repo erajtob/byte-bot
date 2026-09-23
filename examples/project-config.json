@@ -15,8 +15,6 @@
     {
       "id": "demo-opencode",
       "adapter": "opencode-http",
-      "project_id": "demo",
-      "base_url": "http://127.0.0.1:49375",
       "interval_seconds": 15,
       "request_timeout_seconds": 3
     }

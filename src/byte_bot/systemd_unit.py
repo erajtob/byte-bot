@@ -61,7 +61,7 @@ def _under_private_tmp(path: Path) -> bool:
 def _source_paths(config: Config) -> tuple[tuple[str, Path], ...]:
     found: list[tuple[str, Path]] = []
     for source in config.sources:
-        for path in (source.path, source.journal, source.password_file):
+        for path in (source.path, source.journal):
             if path is not None:
                 found.append((source.source_id, Path(path)))
     for project in config.projects:

@@ -587,6 +587,7 @@ def reduce_observation(
                     entity_id=item.id,
                     project_id=item.project_id,
                     after="open",
+                    related_entity_id=item.session_id,
                 )
             continue
         ordering = _ordering(previous.observed_at, item.observed_at)
@@ -627,6 +628,7 @@ def reduce_observation(
                 project_id=item.project_id,
                 before="resolved" if previous.resolved else "open",
                 after="resolved" if resolved else "open",
+                related_entity_id=item.session_id,
             )
 
     for item in sorted(observation.checks, key=lambda value: value.id):

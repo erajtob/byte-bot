@@ -34,7 +34,9 @@ byte-bot is observational by default.
 - Network responses, journals, source files, command output, CI output, model output,
   and Telegram messages are treated as untrusted data.
 - Secrets are kept out of configuration where practical and are never intentionally
-  printed by diagnostics.
+  printed by diagnostics. For managed OpenCode V2, Byte borrows the existing
+  same-user private service credential only in memory and does not copy it into Byte
+  configuration/state.
 
 For the design assumptions and residual risks, see
 [docs/threat-model.md](docs/threat-model.md).

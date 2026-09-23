@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/erajtob/byte-bot/main/install.sh | 
 byte-bot
 ```
 
-On first launch, choose the demo or follow the guided setup for your machine.
+First launch is just **Set up**, **Demo**, or **Quit**. With OpenCode already running, setup is one confirmation and opens the dashboard. Projects are optional and can be added later from the TUI or with `byte-bot project add <path>`.
 
 Already installed?
 
@@ -76,14 +76,17 @@ control Docker or sudo, browse the filesystem, or turn chat text into command in
 
 | Source | What Byte currently supports |
 | --- | --- |
-| OpenCode | Active sessions, projects, model/usage, current activity, and permission/input waits |
+| OpenCode 1.x + 2.x | Active sessions, projects, model/usage, current activity, and permission/input waits |
 | Codex CLI 0.155.1 | Passive observation of an existing `exec --json` capture |
 | Structured project sources | Status and events provided by a project adapter |
 | Local status commands | Exact read-only commands you configure, with timeouts |
 
-OpenCode is not pinned to one release number. Byte checks the small set of data it
-relies on; if that data becomes incompatible, Byte marks the source degraded instead
-of guessing.
+OpenCode is not pinned to one release number. Byte supports the current 1.x Web/server
+contract and the 2.x managed-service contract by checking the small read-only data
+shapes it relies on. For managed V2, Byte discovers the already-running local service
+from OpenCode's private same-user registration, so users do not configure a port or
+copy an OpenCode password into Byte. If an admitted contract becomes incompatible,
+Byte marks the source degraded instead of guessing.
 
 ## Read-only by design
 

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import byte_bot.cli as cli
 from byte_bot.config import load_config
+from byte_bot.onboarding import add_opencode_source, empty_schema2_config
 from byte_bot.storage import write_private_json
 
 
@@ -35,6 +36,8 @@ class LocalSetupTests(unittest.TestCase):
         cfg: Path,
         state: Path,
         answers: list[str],
+        *,
+        managed_opencode: bool = False,
     ) -> tuple[int, str, str]:
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -44,50 +47,58 @@ class LocalSetupTests(unittest.TestCase):
             patch.object(cli.sys, "stdin", FakeTTY()),
             patch("builtins.input", side_effect=answers),
             patch.object(cli, "_print_setup_discovery_hints"),
+            patch.object(
+                cli,
+                "_opencode_setup_available",
+                return_value=managed_opencode,
+            ),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
-            code = cli.main(["setup"])
+            code = cli._setup_local_only()
         return code, stdout.getvalue(), stderr.getvalue()
 
-    def test_no_argument_first_launch_is_friendly_and_read_only(self) -> None:
-        stdout = io.StringIO()
-        stderr = io.StringIO()
-        with (
-            patch.object(cli.sys, "stdin", FakeTTY()),
-            patch("builtins.input", side_effect=["3", "q"]),
-            patch.object(
-                cli,
-                "_setup_local_only",
-                side_effect=AssertionError("first-launch info enrolled a source"),
-            ),
-            patch.object(
-                cli,
-                "_run_tui",
-                side_effect=AssertionError("first-launch info opened the TUI"),
-            ),
-            redirect_stdout(stdout),
-            redirect_stderr(stderr),
-        ):
-            code = cli.main([])
+    def test_no_argument_first_launch_is_minimal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = self._paths(tmp)
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                patch.object(cli, "config_path", return_value=cfg),
+                patch.object(cli.sys, "stdin", FakeTTY()),
+                patch("builtins.input", side_effect=["q"]),
+                patch.object(
+                    cli,
+                    "_run_tui",
+                    side_effect=AssertionError("first-run quit opened TUI"),
+                ),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                code = cli.main([])
 
         self.assertEqual(code, 0)
         self.assertEqual(stderr.getvalue(), "")
         text = stdout.getvalue()
-        self.assertIn("Byte watches agent work", text)
-        self.assertIn("What can Byte see", text)
-        self.assertIn("private model reasoning", text)
-        self.assertIn("Telegram access unless you choose", text)
+        self.assertIn("Byte watches your local coding agents.", text)
+        self.assertIn("[Enter] Set up", text)
+        self.assertIn("d       Demo", text)
+        self.assertIn("q       Quit", text)
+        self.assertNotIn("What can Byte see", text)
+        self.assertNotIn("cached dashboard", text)
 
     def test_first_launch_demo_is_synthetic_then_returns_to_menu(self) -> None:
-        stdout = io.StringIO()
-        with (
-            patch.object(cli.sys, "stdin", FakeTTY()),
-            patch("builtins.input", side_effect=["2", "q"]),
-            patch.object(cli, "_run_tui", return_value=0) as run_tui,
-            redirect_stdout(stdout),
-        ):
-            code = cli.main([])
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = self._paths(tmp)
+            stdout = io.StringIO()
+            with (
+                patch.object(cli, "config_path", return_value=cfg),
+                patch.object(cli.sys, "stdin", FakeTTY()),
+                patch("builtins.input", side_effect=["d", "q"]),
+                patch.object(cli, "_run_tui", return_value=0) as run_tui,
+                redirect_stdout(stdout),
+            ):
+                code = cli.main([])
 
         self.assertEqual(code, 0)
         run_tui.assert_called_once_with(
@@ -97,41 +108,124 @@ class LocalSetupTests(unittest.TestCase):
             theme=None,
         )
 
-    def test_first_launch_setup_remains_explicit(self) -> None:
-        stdout = io.StringIO()
-        with (
-            patch.object(cli.sys, "stdin", FakeTTY()),
-            patch("builtins.input", side_effect=["1"]),
-            patch.object(cli, "_setup_local_only", return_value=0) as setup,
-            redirect_stdout(stdout),
-        ):
-            code = cli.main([])
+    def test_first_launch_setup_is_one_action(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = self._paths(tmp)
+            stdout = io.StringIO()
+            with (
+                patch.object(cli, "config_path", return_value=cfg),
+                patch.object(cli.sys, "stdin", FakeTTY()),
+                patch("builtins.input", side_effect=[""]),
+                patch.object(cli, "_minimal_local_setup", return_value=0) as setup,
+                redirect_stdout(stdout),
+            ):
+                code = cli.main([])
 
         self.assertEqual(code, 0)
         setup.assert_called_once_with()
         text = stdout.getvalue()
-        self.assertIn("Start collection with `byte-bot run`", text)
-        self.assertIn("Telegram is optional later", text)
+        self.assertNotIn("Start collection", text)
+        self.assertNotIn("Telegram is optional later", text)
 
     def test_no_argument_non_tty_is_actionable_without_setup(self) -> None:
-        stdout = io.StringIO()
-        stderr = io.StringIO()
-        with (
-            patch.object(cli.sys, "stdin", FakeNonTTY()),
-            patch.object(
-                cli,
-                "_setup_local_only",
-                side_effect=AssertionError("non-tty launch entered setup"),
-            ),
-            redirect_stdout(stdout),
-            redirect_stderr(stderr),
-        ):
-            code = cli.main([])
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = self._paths(tmp)
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                patch.object(cli, "config_path", return_value=cfg),
+                patch.object(cli.sys, "stdin", FakeNonTTY()),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                code = cli.main([])
 
         self.assertEqual(code, 2)
         self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("byte-bot tui --demo", stderr.getvalue())
-        self.assertIn("byte-bot setup", stderr.getvalue())
+        self.assertIn("byte-bot demo", stderr.getvalue())
+
+    def test_configured_no_argument_launch_opens_dashboard_directly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = self._paths(tmp)
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text("{}", encoding="utf-8")
+            with (
+                patch.object(cli, "config_path", return_value=cfg),
+                patch.object(cli, "_ensure_background_service", return_value=True) as ensure,
+                patch.object(cli, "_wait_for_snapshot") as wait,
+                patch.object(cli, "_run_tui", return_value=0) as run_tui,
+            ):
+                code = cli.main([])
+
+        self.assertEqual(code, 0)
+        ensure.assert_called_once_with()
+        wait.assert_called_once_with()
+        run_tui.assert_called_once_with(
+            demo=False,
+            reduced_motion=False,
+            show_mascot=True,
+            theme=None,
+        )
+
+    def test_minimal_setup_adds_managed_opencode_and_opens_dashboard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, state = self._paths(tmp)
+            stdout = io.StringIO()
+            with (
+                patch.object(cli, "config_path", return_value=cfg),
+                patch.object(cli, "state_path", return_value=state),
+                patch.object(cli.sys, "stdin", FakeTTY()),
+                patch("builtins.input", side_effect=[""]),
+                patch.object(cli, "_opencode_setup_available", return_value=True),
+                patch.object(cli, "_ensure_background_service", return_value=True),
+                patch.object(cli, "_wait_for_snapshot"),
+                patch.object(cli, "_run_tui", return_value=0) as run_tui,
+                redirect_stdout(stdout),
+            ):
+                code = cli._minimal_local_setup()
+
+            config = load_config(cfg)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(config.projects, ())
+        self.assertEqual(len(config.sources), 1)
+        self.assertEqual(config.sources[0].adapter, "opencode-http")
+        self.assertIsNone(config.sources[0].base_url)
+        text = stdout.getvalue()
+        self.assertIn("Found OpenCode.", text)
+        self.assertNotIn("Workspace", text)
+        self.assertNotIn("SAVE LOCAL", text)
+        self.assertNotIn("Project id", text)
+        run_tui.assert_called_once_with(
+            demo=False,
+            reduced_motion=False,
+            show_mascot=True,
+            theme=None,
+        )
+
+    def test_project_add_uses_path_and_infers_name_and_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, state = self._paths(tmp)
+            workspace = Path(tmp) / "My Useful Repo"
+            workspace.mkdir()
+            raw = add_opencode_source(empty_schema2_config())
+            write_private_json(cfg, raw)
+            stdout = io.StringIO()
+            with (
+                patch.object(cli, "config_path", return_value=cfg),
+                patch.object(cli, "state_path", return_value=state),
+                patch.object(cli, "_service_active", return_value=False),
+                redirect_stdout(stdout),
+            ):
+                code = cli.main(["project", "add", str(workspace)])
+            config = load_config(cfg)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(config.projects), 1)
+        self.assertEqual(config.projects[0].name, "My Useful Repo")
+        self.assertEqual(config.projects[0].project_id, "my-useful-repo")
+        self.assertEqual(config.projects[0].roots, (str(workspace.resolve()),))
+        self.assertIn("Added My Useful Repo", stdout.getvalue())
 
     def test_new_local_project_with_spaces_saves_only_after_confirmation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -250,7 +344,6 @@ class LocalSetupTests(unittest.TestCase):
                         "Agent Project",
                         "",
                         "5",
-                        "",
                         "n",
                         "SAVE LOCAL",
                     ],
@@ -264,8 +357,9 @@ class LocalSetupTests(unittest.TestCase):
             source = config.sources[0]
             self.assertEqual(source.adapter, "opencode-http")
             self.assertIsNone(source.project_id)
-            self.assertEqual(source.base_url, "http://127.0.0.1:49375")
+            self.assertIsNone(source.base_url)
             self.assertIn("Machine source: OpenCode", out)
+            self.assertIn("automatic managed-service discovery", out)
             self.assertIn("OpenCode is not contacted", out)
 
     def test_multiple_projects_are_saved_in_one_confirmation(self) -> None:
@@ -301,16 +395,53 @@ class LocalSetupTests(unittest.TestCase):
                 ["project-one", "project-two"],
             )
 
-    def test_empty_first_setup_can_create_local_only_empty_config(self) -> None:
+    def test_managed_opencode_can_be_saved_without_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg, state = self._paths(tmp)
-            code, out, _ = self._run(cfg, state, ["", "SAVE LOCAL"])
+            code, out, err = self._run(
+                cfg,
+                state,
+                ["", "", "SAVE LOCAL"],
+                managed_opencode=True,
+            )
+
             self.assertEqual(code, 0)
+            self.assertEqual(err, "")
             config = load_config(cfg)
             self.assertEqual(config.projects, ())
-            self.assertEqual(config.sources, ())
-            self.assertEqual(config.transports, ())
-            self.assertIn("Local-only empty setup is valid", out)
+            self.assertEqual(len(config.sources), 1)
+            self.assertEqual(config.sources[0].adapter, "opencode-http")
+            self.assertIsNone(config.sources[0].base_url)
+            self.assertIn("OpenCode managed service detected", out)
+            self.assertIn("automatic local discovery", out)
+            self.assertIn("Other / unassigned", out)
+
+    def test_empty_first_setup_is_not_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, state = self._paths(tmp)
+            code, out, _ = self._run(cfg, state, ["", "q"])
+
+            self.assertEqual(code, 2)
+            self.assertFalse(cfg.exists())
+            self.assertFalse(state.parent.exists())
+            self.assertIn("Nothing selected yet", out)
+            self.assertIn("Setup cancelled", out)
+
+    def test_declined_managed_opencode_then_empty_setup_is_not_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, state = self._paths(tmp)
+            code, out, _ = self._run(
+                cfg,
+                state,
+                ["n", "", "q"],
+                managed_opencode=True,
+            )
+
+            self.assertEqual(code, 2)
+            self.assertFalse(cfg.exists())
+            self.assertFalse(state.parent.exists())
+            self.assertIn("OpenCode managed service detected", out)
+            self.assertIn("Nothing selected yet", out)
 
     def test_rerun_blank_retains_existing_config_byte_for_byte(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

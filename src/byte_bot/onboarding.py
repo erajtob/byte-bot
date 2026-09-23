@@ -191,7 +191,7 @@ def add_local_project(
 
 def add_opencode_source(
     raw_config: dict[str, Any],
-    base_url: str,
+    base_url: str | None = None,
 ) -> dict[str, Any]:
     """Add one machine-level OpenCode observer without contacting the service."""
 
@@ -201,7 +201,11 @@ def add_opencode_source(
     sources = target.get("sources")
     if not isinstance(sources, list):
         raise ValueError("schema-2 sources must be an array")
-    origin = normalize_loopback_origin(base_url.strip())
+    origin = (
+        normalize_loopback_origin(base_url.strip())
+        if base_url is not None
+        else None
+    )
     existing_opencode = [
         source
         for source in sources
@@ -210,7 +214,9 @@ def add_opencode_source(
     if existing_opencode:
         if len(existing_opencode) == 1:
             existing_url = existing_opencode[0].get("base_url")
-            if isinstance(existing_url, str):
+            if origin is None and existing_url is None:
+                return target
+            if origin is not None and isinstance(existing_url, str):
                 try:
                     if normalize_loopback_origin(existing_url) == origin:
                         return target
@@ -220,17 +226,17 @@ def add_opencode_source(
 
     if OPENCODE_SOURCE_ID.casefold() in _casefold_ids(sources, "id"):
         raise ValueError(f"source id already exists: {OPENCODE_SOURCE_ID}")
-    sources.append(
-        {
-            "id": OPENCODE_SOURCE_ID,
-            "adapter": "opencode-http",
-            "base_url": origin,
-            "interval_seconds": DEFAULT_COLLECTION_SECONDS,
-            "stale_after_seconds": (
-                DEFAULT_COLLECTION_SECONDS * DEFAULT_STALE_MULTIPLIER
-            ),
-        }
-    )
+    source: dict[str, Any] = {
+        "id": OPENCODE_SOURCE_ID,
+        "adapter": "opencode-http",
+        "interval_seconds": DEFAULT_COLLECTION_SECONDS,
+        "stale_after_seconds": (
+            DEFAULT_COLLECTION_SECONDS * DEFAULT_STALE_MULTIPLIER
+        ),
+    }
+    if origin is not None:
+        source["base_url"] = origin
+    sources.append(source)
     parse_config(target)
     return target
 
@@ -240,15 +246,24 @@ def preview_local_config(raw_config: dict[str, Any]) -> tuple[str, ...]:
 
     config = parse_config(raw_config)
     lines: list[str] = ["Local monitoring plan:"]
-    if not config.projects:
-        lines.append("  No projects yet. Local-only empty setup is valid.")
     machine_sources = [
         source for source in config.sources if source.project_id is None
     ]
+    if not config.projects:
+        if any(source.adapter == "opencode-http" for source in machine_sources):
+            lines.append(
+                "  No named projects yet. Unmatched OpenCode sessions appear locally "
+                "under Other / unassigned."
+            )
+        else:
+            lines.append("  No projects yet.")
     for source in machine_sources:
         if source.adapter == "opencode-http":
             lines.append("  Machine source: OpenCode (read-only loopback metadata)")
-            lines.append(f"    endpoint: {source.base_url}")
+            if source.base_url is None:
+                lines.append("    endpoint: automatic managed-service discovery")
+            else:
+                lines.append(f"    endpoint: {source.base_url}")
             lines.append(f"    check every: {source.interval_seconds:g}s")
     source_map = {
         source.project_id: source

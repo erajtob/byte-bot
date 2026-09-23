@@ -33,6 +33,7 @@ from byte_bot.notifications import (
     enqueue_transitions,
     fail_notification,
     next_due_notification,
+    project_notification_transitions,
     prune_notification_state,
     rate_limit_retry_seconds,
     render_notification,
@@ -187,6 +188,101 @@ def write_session_event(journal: Path, sequence: int, lifecycle: Lifecycle) -> N
     }
     with journal.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
+class NotificationProjectionTests(unittest.TestCase):
+    def test_correlated_blocked_and_blocker_opened_become_one_notification(self) -> None:
+        lifecycle = Transition(
+            sequence=1,
+            kind=TransitionKind.LIFECYCLE_CHANGED,
+            entity_id="session-1",
+            project_id="alpha",
+            source_id="opencode-http:machine",
+            before=Lifecycle.RUNNING.value,
+            after=Lifecycle.BLOCKED.value,
+        )
+        blocker = Transition(
+            sequence=2,
+            kind=TransitionKind.BLOCKER_OPENED,
+            entity_id="blocker-1",
+            project_id="alpha",
+            source_id="opencode-http:machine",
+            after="open",
+            related_entity_id="session-1",
+        )
+
+        projected = project_notification_transitions(
+            (lifecycle, blocker),
+            allowed_projects=frozenset({"alpha"}),
+            unassigned_project_id="__byte_unassigned__",
+        )
+
+        self.assertEqual(projected, (blocker,))
+        queued = enqueue(NotificationState(), projected, at=T0)
+        self.assertEqual(len(queued.items), 1)
+        self.assertEqual(queued.items[0].category.value, "blocker")
+
+    def test_blocked_lifecycle_remains_fallback_without_explicit_blocker(self) -> None:
+        lifecycle = Transition(
+            sequence=1,
+            kind=TransitionKind.LIFECYCLE_CHANGED,
+            entity_id="session-1",
+            project_id="alpha",
+            source_id="opencode-http:machine",
+            before=Lifecycle.RUNNING.value,
+            after=Lifecycle.BLOCKED.value,
+        )
+        self.assertEqual(
+            project_notification_transitions(
+                (lifecycle,),
+                allowed_projects=frozenset({"alpha"}),
+                unassigned_project_id="__byte_unassigned__",
+            ),
+            (lifecycle,),
+        )
+
+    def test_unassigned_blocker_is_machine_scoped_without_project_identity(self) -> None:
+        blocker = Transition(
+            sequence=1,
+            kind=TransitionKind.BLOCKER_OPENED,
+            entity_id="blocker-1",
+            project_id="__byte_unassigned__",
+            source_id="opencode-http:machine",
+            after="open",
+            related_entity_id="session-1",
+        )
+        projected = project_notification_transitions(
+            (blocker,),
+            allowed_projects=frozenset({"alpha"}),
+            unassigned_project_id="__byte_unassigned__",
+        )
+
+        self.assertEqual(len(projected), 1)
+        self.assertIsNone(projected[0].project_id)
+        queued = enqueue(NotificationState(), projected, at=T0)
+        message = render_notification(queued.items[0], None)
+        self.assertIn("Byte · This machine", message)
+        self.assertIn("Unassigned agent needs you", message)
+        self.assertNotIn("__byte_unassigned__", message)
+
+    def test_unassigned_done_is_not_exported(self) -> None:
+        done = Transition(
+            sequence=1,
+            kind=TransitionKind.LIFECYCLE_CHANGED,
+            entity_id="session-1",
+            project_id="__byte_unassigned__",
+            source_id="opencode-http:machine",
+            before=Lifecycle.RUNNING.value,
+            after=Lifecycle.DONE.value,
+        )
+        self.assertEqual(
+            project_notification_transitions(
+                (done,),
+                allowed_projects=frozenset({"alpha"}),
+                unassigned_project_id="__byte_unassigned__",
+            ),
+            (),
+        )
 
 
 class CoalescingPolicyTests(unittest.TestCase):

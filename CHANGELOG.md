@@ -4,6 +4,38 @@
 
 No unreleased changes yet.
 
+## 0.1.5 - 2026-09-23
+
+OpenCode compatibility, simpler onboarding, and more reliable attention notifications.
+
+- supports both OpenCode 1.x and 2.x observation contracts without version pinning;
+- discovers an already-running managed OpenCode V2 service from OpenCode's own
+  same-user private registration, including whichever numeric loopback port it
+  registered;
+- uses the registered OpenCode connection credential only in process memory for
+  bounded read-only requests and never copies it into Byte config/state/logs;
+- removes the obsolete Byte-owned OpenCode credential mechanism: first 0.1.5 startup
+  migrates the old Byte-local `opencode.password` config to managed discovery and
+  deletes that private credential file;
+- keeps unauthenticated V1/custom explicit loopback configurations working while
+  managed V2 follows OpenCode's registered loopback endpoint automatically;
+- validates managed registration ownership, permissions, size, schema, loopback URL,
+  PID and version and fails closed when the contract is unsafe or stale;
+- replaces the old setup wizard with a minimal Set up / Demo / Quit first launch;
+  projects are optional and can be added later from the dashboard or
+  `byte-bot project add <path>`;
+- starts Byte's own Linux/WSL user service during setup and safely recovers the
+  same-user systemd bus when login shells omit its environment variables;
+- adds a home-rooted project picker, keeps `a` as the compact add-project shortcut,
+  and supports `q` or `Ctrl+C` to leave the dashboard;
+- shows Telegram configured/not-configured status in the TUI and lets `t` launch
+  the existing private hidden-token pairing flow;
+- sends one generic machine-scoped alert when an unassigned local agent needs
+  attention without exposing its workspace identity or content to Telegram;
+- correlates a BLOCKED lifecycle change with its explicit blocker so one human
+  interruption produces one push instead of duplicate "Byte needs you" alerts;
+- never starts, stops, restarts, reconfigures or port-scans OpenCode.
+
 ## 0.1.4 - 2026-09-23
 
 OpenCode Web presence patch from first external WSL Beta feedback.
