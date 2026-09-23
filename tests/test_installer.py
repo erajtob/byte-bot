@@ -267,12 +267,12 @@ class InstallerTests(unittest.TestCase):
             root = Path(tmp)
             fake_uv, log = self._fake_uv(root)
             env = self._env(root, fake_uv, log)
-            env["FAKE_BYTE_VERSION"] = "0.1.2"
+            env["FAKE_BYTE_VERSION"] = "0.1.3"
 
             result = self._run(["install"], env=env)
 
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("byte-bot 0.1.2 installed.", result.stdout)
+            self.assertIn("byte-bot 0.1.3 installed.", result.stdout)
 
 
 if __name__ == "__main__":

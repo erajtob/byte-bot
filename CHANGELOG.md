@@ -4,6 +4,19 @@
 
 No unreleased changes yet.
 
+## 0.1.3 - 2026-09-22
+
+OpenCode Web presence patch from first external WSL Beta feedback.
+
+- when no execution is active, reads one fixed newest-first bounded session list
+  and shows the newest matching session per configured project as IDLE;
+- keeps `/api/session/active` authoritative for RUNNING execution;
+- ignores archived sessions and does not retain OpenCode session titles, prompts,
+  messages, or raw content;
+- verified against an official disposable OpenCode Web 1.18.32 server where an
+  idle Web session is listed by `/api/session` but absent from
+  `/api/session/active`.
+
 ## 0.1.2 - 2026-09-22
 
 Compatibility patch for current OpenCode servers.
