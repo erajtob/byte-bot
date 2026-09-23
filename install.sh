@@ -2,7 +2,7 @@
 set -eu
 
 PROJECT="byte-bot"
-DEFAULT_VERSION="0.1.1"
+DEFAULT_VERSION="0.1.2"
 PYPI_INDEX="https://pypi.org/simple"
 UV_INSTALLER_VERSION="0.12.17"
 UV_INSTALLER="https://astral.sh/uv/$UV_INSTALLER_VERSION/install.sh"

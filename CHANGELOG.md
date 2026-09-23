@@ -4,6 +4,17 @@
 
 No unreleased changes yet.
 
+## 0.1.2 - 2026-09-22
+
+Compatibility patch for current OpenCode servers.
+
+- probes the bounded read-only health/version contracts used by OpenCode v1 and
+  v2 when the legacy `/api/info` route is unavailable or returns non-JSON;
+- verified against a disposable real OpenCode 1.18.32 server;
+- preserves the existing legacy `/api/info` contract for older Byte setups;
+- keeps authentication failures, unavailable servers, explicit unhealthy state,
+  and unsupported response shapes fail-closed.
+
 ## 0.1.1 - 2026-09-22
 
 First public Linux Beta.

@@ -13,7 +13,9 @@ from byte_bot.adapters.opencode_http import (
     _MAX_USAGE_SESSIONS,
     ACTIVE_PATH,
     ADAPTER_NAME,
+    API_HEALTH_PATH,
     FORM_SUFFIX,
+    GLOBAL_HEALTH_PATH,
     INFO_PATH,
     MAX_ACTIVITY_RESPONSE_BYTES,
     MAX_RESPONSE_BYTES,
@@ -253,6 +255,102 @@ class OpenCodeAdapterTests(unittest.TestCase):
         self.assertEqual(session.usage.cost_amount, 0.0)
         self.assertEqual(session.usage.cost_currency, "USD")
         self.assertEqual(session.usage.cost_kind, "estimated")
+
+    def test_current_v1_falls_back_from_legacy_info_to_global_health(self) -> None:
+        paths: list[str] = []
+
+        def fetch(
+            origin: str,
+            path: str,
+            password: str | None,
+            timeout: float,
+        ) -> object:
+            del origin, password, timeout
+            paths.append(path)
+            if path == INFO_PATH:
+                raise _OpenCodeFailure(
+                    "malformed_response",
+                    "OpenCode returned invalid JSON",
+                )
+            if path == GLOBAL_HEALTH_PATH:
+                return {"healthy": True, "version": "1.18.32"}
+            if path == ACTIVE_PATH:
+                return {"data": {}}
+            self.fail(f"unexpected route: {path}")
+
+        result = observe_opencode(
+            source_id="open-main",
+            base_url=ORIGIN,
+            now=T0,
+            fetch_json=fetch,
+        )
+
+        self.assertEqual(paths, [INFO_PATH, GLOBAL_HEALTH_PATH, ACTIVE_PATH])
+        self.assertEqual(result.version, "1.18.32")
+        self.assertEqual(result.health.status, SourceStatus.OK)
+        self.assertFalse(result.errors)
+
+    def test_current_v2_falls_back_to_api_health(self) -> None:
+        paths: list[str] = []
+
+        def fetch(
+            origin: str,
+            path: str,
+            password: str | None,
+            timeout: float,
+        ) -> object:
+            del origin, password, timeout
+            paths.append(path)
+            if path in {INFO_PATH, GLOBAL_HEALTH_PATH}:
+                raise _OpenCodeFailure("http_error", "OpenCode HTTP request failed")
+            if path == API_HEALTH_PATH:
+                return {"healthy": True, "version": "2.0.0", "pid": 123}
+            if path == ACTIVE_PATH:
+                return {"data": {}}
+            self.fail(f"unexpected route: {path}")
+
+        result = observe_opencode(
+            source_id="open-main",
+            base_url=ORIGIN,
+            now=T0,
+            fetch_json=fetch,
+        )
+
+        self.assertEqual(
+            paths,
+            [INFO_PATH, GLOBAL_HEALTH_PATH, API_HEALTH_PATH, ACTIVE_PATH],
+        )
+        self.assertEqual(result.version, "2.0.0")
+        self.assertEqual(result.health.status, SourceStatus.OK)
+        self.assertFalse(result.errors)
+
+    def test_health_reported_unhealthy_does_not_probe_other_protocols(self) -> None:
+        paths: list[str] = []
+
+        def fetch(
+            origin: str,
+            path: str,
+            password: str | None,
+            timeout: float,
+        ) -> object:
+            del origin, password, timeout
+            paths.append(path)
+            if path == INFO_PATH:
+                raise _OpenCodeFailure("http_error", "OpenCode HTTP request failed")
+            if path == GLOBAL_HEALTH_PATH:
+                return {"healthy": False, "version": "1.18.32"}
+            self.fail(f"unexpected route: {path}")
+
+        result = observe_opencode(
+            source_id="open-main",
+            base_url=ORIGIN,
+            now=T0,
+            fetch_json=fetch,
+        )
+
+        self.assertEqual(paths, [INFO_PATH, GLOBAL_HEALTH_PATH])
+        self.assertEqual(result.errors[0].code, "unhealthy")
+        self.assertEqual(result.health.status, SourceStatus.ERROR)
 
     def test_activity_uses_structure_without_retaining_reasoning_text(self) -> None:
         private_reasoning = "SECRET reasoning about credentials and /private/path"
@@ -685,7 +783,11 @@ class OpenCodeAdapterTests(unittest.TestCase):
                     fetch_json=fetch,
                 )
 
-                self.assertEqual(paths, [INFO_PATH])
+                self.assertEqual(
+                    paths,
+                    [INFO_PATH, GLOBAL_HEALTH_PATH, API_HEALTH_PATH],
+                )
+                self.assertNotIn(ACTIVE_PATH, paths)
                 self.assertEqual(result.errors[0].code, "malformed_info")
                 self.assertEqual(result.health.status, SourceStatus.ERROR)
 
