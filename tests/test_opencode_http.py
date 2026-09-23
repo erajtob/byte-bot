@@ -209,7 +209,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
                 (ORIGIN, f"/api/session/{SESSION_ID}{FORM_SUFFIX}"),
                 (
                     ORIGIN,
-                    f"/api/session/{SESSION_ID}{MESSAGE_SUFFIX}?limit=1&order=desc&type=assistant",
+                    f"/api/session/{SESSION_ID}{MESSAGE_SUFFIX}?limit=2&order=desc",
                 ),
             ],
         )
@@ -315,6 +315,11 @@ class OpenCodeAdapterTests(unittest.TestCase):
                     "data": [listed],
                     "cursor": {"previous": None, "next": None},
                 }
+            if f"{MESSAGE_SUFFIX}?" in path:
+                return {
+                    "data": [],
+                    "cursor": {"previous": None, "next": None},
+                }
             self.fail(f"unexpected route: {path}")
 
         result = observe_opencode(
@@ -325,7 +330,12 @@ class OpenCodeAdapterTests(unittest.TestCase):
             fetch_json=fetch,
         )
 
-        self.assertEqual(paths, [INFO_PATH, ACTIVE_PATH, SESSION_LIST_PATH])
+        self.assertEqual(
+            paths[:3],
+            [INFO_PATH, ACTIVE_PATH, SESSION_LIST_PATH],
+        )
+        self.assertEqual(len(paths), 4)
+        self.assertTrue(paths[3].endswith("?limit=2&order=desc"))
         self.assertEqual(len(result.sessions), 1)
         session = result.sessions[0]
         self.assertEqual(session.native_id, SESSION_ID)
@@ -336,6 +346,73 @@ class OpenCodeAdapterTests(unittest.TestCase):
         self.assertEqual(session.model, "muse-spark-1.3-contributor-free")
         self.assertIsNotNone(session.usage)
         self.assertNotIn(private_title, repr(result))
+        self.assertEqual(result.health.status, SourceStatus.OK)
+        self.assertFalse(result.errors)
+
+    def test_idle_web_session_is_promoted_to_running_from_projected_activity(self) -> None:
+        paths: list[str] = []
+        private_reasoning = "SECRET in-progress reasoning"
+        listed = session_metadata(directory="/workspace/alpha")["data"]
+        assert isinstance(listed, dict)
+
+        def fetch(
+            origin: str,
+            path: str,
+            password: str | None,
+            timeout: float,
+        ) -> object:
+            del origin, password, timeout
+            paths.append(path)
+            if path == INFO_PATH:
+                return {"version": "1.18.32"}
+            if path == ACTIVE_PATH:
+                return {"data": {}}
+            if path == SESSION_LIST_PATH:
+                return {
+                    "data": [listed],
+                    "cursor": {"previous": None, "next": None},
+                }
+            if f"{MESSAGE_SUFFIX}?" in path:
+                return {
+                    "data": [
+                        {
+                            "id": "msg_running",
+                            "type": "assistant",
+                            "time": {"created": int(T0.timestamp() * 1000)},
+                            "content": [
+                                {
+                                    "type": "reasoning",
+                                    "id": "reasoning_running",
+                                    "text": private_reasoning,
+                                    "time": {"created": int(T0.timestamp() * 1000)},
+                                }
+                            ],
+                        }
+                    ],
+                    "cursor": {"previous": None, "next": None},
+                }
+            self.fail(f"unexpected route: {path}")
+
+        result = observe_opencode(
+            source_id="open-main",
+            base_url=ORIGIN,
+            now=T0,
+            project_roots=(("alpha", "/workspace/alpha"),),
+            fetch_json=fetch,
+        )
+
+        self.assertEqual(len(result.sessions), 1)
+        self.assertEqual(result.sessions[0].lifecycle, Lifecycle.RUNNING)
+        self.assertEqual(len(result.events), 1)
+        self.assertEqual(
+            result.events[0].payload,
+            {"kind": "task", "label": "thinking", "state": "RUNNING"},
+        )
+        activity_paths = [path for path in paths if f"{MESSAGE_SUFFIX}?" in path]
+        self.assertEqual(len(activity_paths), 1)
+        self.assertTrue(activity_paths[0].endswith("?limit=2&order=desc"))
+        self.assertNotIn("type=assistant", activity_paths[0])
+        self.assertNotIn(private_reasoning, repr(result))
         self.assertEqual(result.health.status, SourceStatus.OK)
         self.assertFalse(result.errors)
 
@@ -383,6 +460,11 @@ class OpenCodeAdapterTests(unittest.TestCase):
                         archived_beta,
                         current_beta,
                     ],
+                    "cursor": {"previous": None, "next": None},
+                }
+            if f"{MESSAGE_SUFFIX}?" in path:
+                return {
+                    "data": [],
                     "cursor": {"previous": None, "next": None},
                 }
             self.fail(f"unexpected route: {path}")
@@ -1476,7 +1558,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
         fake = FakeHTTPConnection(response)
         path = (
             f"/api/session/{SESSION_ID}{MESSAGE_SUFFIX}"
-            "?limit=1&order=desc&type=assistant"
+            "?limit=2&order=desc"
         )
         with patch(
             "byte_bot.adapters.opencode_http.http.client.HTTPConnection",
@@ -1496,7 +1578,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
             f"/api/session/{SESSION_ID}{MESSAGE_SUFFIX}?limit=2&order=desc&type=assistant",
             f"/api/session/{SESSION_ID}{MESSAGE_SUFFIX}?limit=1&order=asc&type=assistant",
             f"/api/session/{SESSION_ID}{MESSAGE_SUFFIX}?limit=1&order=desc&type=user",
-            f"/api/session/{SESSION_ID}{MESSAGE_SUFFIX}?limit=1&order=desc&type=assistant&x=1",
+            f"/api/session/{SESSION_ID}{MESSAGE_SUFFIX}?limit=2&order=desc&x=1",
         ):
             with (
                 patch(
@@ -1511,7 +1593,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
     def test_http_activity_response_uses_separate_bounded_cap(self) -> None:
         path = (
             f"/api/session/{SESSION_ID}{MESSAGE_SUFFIX}"
-            "?limit=1&order=desc&type=assistant"
+            "?limit=2&order=desc"
         )
         valid_body = b'{"data":[],"cursor":{"previous":null,"next":null}}'
 

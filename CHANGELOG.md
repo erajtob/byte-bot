@@ -10,9 +10,12 @@ OpenCode Web presence patch from first external WSL Beta feedback.
 
 - when no execution is active, reads one fixed newest-first bounded session list
   and shows the newest matching session per configured project as IDLE;
-- keeps `/api/session/active` authoritative for RUNNING execution;
+- keeps `/api/session/active` authoritative for RUNNING execution, and when that
+  snapshot is empty uses the two newest projected messages to recognize structural
+  in-progress assistant/tool activity and promote matching Web sessions to RUNNING;
+- uses only valid OpenCode 1.18.32 message-list query fields (`limit`, `order`);
 - ignores archived sessions and does not retain OpenCode session titles, prompts,
-  messages, or raw content;
+  message text, reasoning text, tool bodies, or raw content;
 - verified against an official disposable OpenCode Web 1.18.32 server where an
   idle Web session is listed by `/api/session` but absent from
   `/api/session/active`.

@@ -2,9 +2,10 @@
 
 Only an explicitly configured loopback origin is contacted. The adapter issues
 fixed read-only GET requests for server health, active-session identity, a bounded
-newest-first session-presence list, and bounded metadata for active sessions. It
-never starts OpenCode, follows redirects, reads transcripts/context routes or reads
-the live OpenCode database.
+newest-first session-presence list, bounded metadata, and bounded projected activity
+needed to classify current work. It never starts OpenCode, follows redirects, stores
+message content, reads arbitrary transcript/context routes, or reads the live
+OpenCode database.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import re
 import ssl
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -66,14 +67,14 @@ SESSION_PATH_PREFIX = "/api/session/"
 PERMISSION_SUFFIX = "/permission"
 FORM_SUFFIX = "/form"
 MESSAGE_SUFFIX = "/message"
-_ACTIVITY_QUERY = "limit=1&order=desc&type=assistant"
+_ACTIVITY_QUERY = "limit=2&order=desc"
 _SESSION_ID_RE = re.compile(r"^ses[A-Za-z0-9_-]{1,125}$")
 _MAX_USAGE_SESSIONS = 16
 _MAX_INTERVENTION_SESSIONS = 16
 _MAX_ACTIVITY_SESSIONS = 16
 _MAX_IDLE_PROJECT_SESSIONS = 12
 _MAX_PENDING_ITEMS = 32
-_MAX_ACTIVITY_MESSAGES = 1
+_MAX_ACTIVITY_MESSAGES = 2
 _MAX_ACTIVITY_PARTS = 64
 _MAX_WORKSPACE_PATH = 4096
 _MAX_USAGE_COUNT = (1 << 63) - 1
@@ -941,7 +942,7 @@ def observe_opencode(
                         )
                     )
             else:
-                sessions.extend(
+                idle_sessions = list(
                     _idle_project_sessions(
                         listed_rows,
                         source_id=source_id,
@@ -949,6 +950,49 @@ def observe_opencode(
                         project_roots=project_roots,
                     )
                 )
+                for index, session in enumerate(idle_sessions):
+                    if activity_attempts >= _MAX_ACTIVITY_SESSIONS:
+                        break
+                    activity_attempts += 1
+                    try:
+                        activity_payload = fetch_json(
+                            origin,
+                            _session_message_path(session.native_id),
+                            password,
+                            timeout_seconds,
+                        )
+                        activity = _message_activity(
+                            activity_payload,
+                            source_id=source_id,
+                            native_id=session.native_id,
+                            session_id=session.id,
+                            observed_at=observed_at,
+                        )
+                    except _OpenCodeFailure as exc:
+                        if exc.code not in {
+                            "http_error",
+                            "malformed_response",
+                            "malformed_session_activity",
+                        }:
+                            errors.append(
+                                CollectionError(
+                                    code=exc.code,
+                                    message=exc.message,
+                                    source_id=source_id,
+                                )
+                            )
+                        continue
+                    if (
+                        activity is None
+                        or activity.payload.get("state") != "RUNNING"
+                    ):
+                        continue
+                    events.append(activity)
+                    idle_sessions[index] = replace(
+                        session,
+                        lifecycle=Lifecycle.RUNNING,
+                    )
+                sessions.extend(idle_sessions)
 
         for native_id, record in sorted(data.items(), key=lambda item: str(item[0])):
             if (
