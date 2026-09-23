@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -22,6 +21,9 @@ from byte_bot.adapters.opencode_http import (
     MESSAGE_SUFFIX,
     PERMISSION_SUFFIX,
     SESSION_LIST_PATH,
+    V1_QUESTION_PATH,
+    V1_SESSION_PATH_PREFIX,
+    V1_STATUS_PATH,
     OpenCodeObservation,
     _http_get_json,
     _OpenCodeFailure,
@@ -49,6 +51,7 @@ from byte_bot.model import (
     SourceHealth,
     SourceStatus,
 )
+from byte_bot.notifications import render_notification
 from byte_bot.presentation import ByteMood, build_byte_state, build_dashboard_model
 
 T0 = datetime(2026, 9, 18, 23, 0, 0, tzinfo=UTC)
@@ -277,6 +280,8 @@ class OpenCodeAdapterTests(unittest.TestCase):
                 return {"healthy": True, "version": "1.18.32"}
             if path == ACTIVE_PATH:
                 return {"data": {}}
+            if path == V1_STATUS_PATH:
+                return {}
             self.fail(f"unexpected route: {path}")
 
         result = observe_opencode(
@@ -286,10 +291,125 @@ class OpenCodeAdapterTests(unittest.TestCase):
             fetch_json=fetch,
         )
 
-        self.assertEqual(paths, [INFO_PATH, GLOBAL_HEALTH_PATH, ACTIVE_PATH])
+        self.assertEqual(paths, [INFO_PATH, GLOBAL_HEALTH_PATH, ACTIVE_PATH, V1_STATUS_PATH])
         self.assertEqual(result.version, "1.18.32")
         self.assertEqual(result.health.status, SourceStatus.OK)
         self.assertFalse(result.errors)
+
+    def test_current_v1_busy_status_is_running_with_private_activity_discarded(self) -> None:
+        paths: list[str] = []
+        private_reasoning = "SECRET V1 reasoning body"
+
+        def fetch(
+            origin: str,
+            path: str,
+            password: str | None,
+            timeout: float,
+        ) -> object:
+            del origin, password, timeout
+            paths.append(path)
+            if path == INFO_PATH:
+                raise _OpenCodeFailure("malformed_response", "OpenCode returned invalid JSON")
+            if path == GLOBAL_HEALTH_PATH:
+                return {"healthy": True, "version": "1.18.31"}
+            if path == ACTIVE_PATH:
+                return {"data": {}}
+            if path == V1_STATUS_PATH:
+                return {SESSION_ID: {"type": "busy"}}
+            if path.endswith(PERMISSION_SUFFIX):
+                return {"data": []}
+            if path.endswith(FORM_SUFFIX):
+                raise _OpenCodeFailure("malformed_response", "OpenCode returned invalid JSON")
+            if path == V1_QUESTION_PATH:
+                return []
+            if path.startswith(V1_SESSION_PATH_PREFIX) and f"{MESSAGE_SUFFIX}?" in path:
+                return [
+                    {
+                        "info": {
+                            "role": "assistant",
+                            "time": {"created": int(T0.timestamp() * 1000)},
+                        },
+                        "parts": [
+                            {
+                                "type": "tool",
+                                "name": "bash",
+                                "state": {
+                                    "status": "running",
+                                    "input": {"command": private_reasoning},
+                                },
+                            }
+                        ],
+                    }
+                ]
+            if f"{MESSAGE_SUFFIX}?" in path:
+                return {"data": [], "cursor": {"previous": None, "next": None}}
+            return session_metadata(directory="/workspace/alpha")
+
+        result = observe_opencode(
+            source_id="open-v1",
+            base_url=ORIGIN,
+            now=T0,
+            project_roots=(("alpha", "/workspace/alpha"),),
+            fetch_json=fetch,
+        )
+
+        self.assertEqual(result.version, "1.18.31")
+        self.assertEqual(len(result.sessions), 1)
+        self.assertEqual(result.sessions[0].lifecycle, Lifecycle.RUNNING)
+        self.assertEqual(result.sessions[0].project_id, "alpha")
+        self.assertEqual(result.health.status, SourceStatus.OK)
+        self.assertFalse(result.errors)
+        self.assertIn(V1_STATUS_PATH, paths)
+        self.assertIn(V1_QUESTION_PATH, paths)
+        self.assertEqual(result.events[0].payload["label"], "running-command")
+        self.assertNotIn(private_reasoning, repr(result))
+
+    def test_current_v1_question_fallback_blocks_without_retaining_question(self) -> None:
+        private_question = "SECRET V1 question text"
+
+        def fetch(
+            origin: str,
+            path: str,
+            password: str | None,
+            timeout: float,
+        ) -> object:
+            del origin, password, timeout
+            if path == INFO_PATH:
+                raise _OpenCodeFailure("malformed_response", "OpenCode returned invalid JSON")
+            if path == GLOBAL_HEALTH_PATH:
+                return {"healthy": True, "version": "1.18.31"}
+            if path == ACTIVE_PATH:
+                return {"data": {}}
+            if path == V1_STATUS_PATH:
+                return {SESSION_ID: {"type": "busy"}}
+            if path.endswith(PERMISSION_SUFFIX):
+                return {"data": []}
+            if path.endswith(FORM_SUFFIX):
+                raise _OpenCodeFailure("malformed_response", "OpenCode returned invalid JSON")
+            if path == V1_QUESTION_PATH:
+                return [{
+                    "id": "que_private",
+                    "sessionID": SESSION_ID,
+                    "questions": [{"question": private_question}],
+                }]
+            if f"{MESSAGE_SUFFIX}?" in path:
+                return {"data": [], "cursor": {"previous": None, "next": None}}
+            return session_metadata(directory="/workspace/alpha")
+
+        result = observe_opencode(
+            source_id="open-v1",
+            base_url=ORIGIN,
+            now=T0,
+            project_roots=(("alpha", "/workspace/alpha"),),
+            fetch_json=fetch,
+        )
+
+        self.assertEqual(result.sessions[0].lifecycle, Lifecycle.BLOCKED)
+        self.assertEqual(len(result.blockers), 1)
+        self.assertEqual(result.health.status, SourceStatus.OK)
+        self.assertFalse(result.errors)
+        self.assertNotIn(private_question, repr(result))
+        self.assertNotIn("que_private", repr(result))
 
     def test_idle_web_session_is_visible_without_retaining_title(self) -> None:
         paths: list[str] = []
@@ -1393,6 +1513,48 @@ class OpenCodeAdapterTests(unittest.TestCase):
         self.assertTrue(any(item.code == "malformed_permission" for item in result.errors))
         self.assertNotIn(private_marker, repr(result))
 
+    def test_v2_malformed_form_never_probes_v1_question_route(self) -> None:
+        paths: list[str] = []
+
+        def fetch(
+            origin: str,
+            path: str,
+            password: str | None,
+            timeout: float,
+        ) -> object:
+            del origin, password, timeout
+            paths.append(path)
+            if path == INFO_PATH:
+                return {"version": TEST_VERSION}
+            if path == ACTIVE_PATH:
+                return {"data": {SESSION_ID: {"type": "running"}}}
+            if path.endswith(PERMISSION_SUFFIX):
+                return {"data": []}
+            if path.endswith(FORM_SUFFIX):
+                raise _OpenCodeFailure(
+                    "malformed_response",
+                    "OpenCode returned invalid JSON",
+                )
+            if path == V1_QUESTION_PATH:
+                self.fail("V2 must not probe the V1 question route")
+            if f"{MESSAGE_SUFFIX}?" in path:
+                return {"data": [], "cursor": {"previous": None, "next": None}}
+            return session_metadata()
+
+        result = observe_opencode(
+            source_id="open-v2",
+            base_url=ORIGIN,
+            now=T0,
+            fetch_json=fetch,
+        )
+
+        self.assertNotIn(V1_QUESTION_PATH, paths)
+        self.assertFalse(result.interventions_complete)
+        self.assertEqual(result.sessions[0].lifecycle, Lifecycle.RUNNING)
+        self.assertTrue(
+            any(item.code == "malformed_response" for item in result.errors)
+        )
+
     def test_pending_intervention_record_count_is_bounded(self) -> None:
         def fetch(
             origin: str,
@@ -1420,68 +1582,6 @@ class OpenCodeAdapterTests(unittest.TestCase):
         self.assertFalse(result.interventions_complete)
         self.assertTrue(any(item.code == "malformed_permission" for item in result.errors))
         self.assertFalse(result.blockers)
-
-    def test_password_file_is_local_input_not_response_authority(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            password_file = Path(tmp) / "opencode.password"
-            password_file.write_text("fixture-password\n", encoding="utf-8")
-            password_file.chmod(0o600)
-            seen: list[tuple[str, str | None]] = []
-
-            def fetch(
-                origin: str,
-                path: str,
-                password: str | None,
-                timeout: float,
-            ) -> object:
-                seen.append((path, password))
-                if path == INFO_PATH:
-                    return {
-                        "version": TEST_VERSION,
-                        "next_path": "/api/tui/control/next",
-                    }
-                return (
-                    {
-                        "data": {},
-                        "method": "POST",
-                    }
-                    if False
-                    else {"data": {}}
-                )
-
-            result = observe_opencode(
-                source_id="open-main",
-                base_url=ORIGIN,
-                password_file=password_file,
-                now=T0,
-                fetch_json=fetch,
-            )
-
-            self.assertEqual(
-                [path for path, _ in seen],
-                [INFO_PATH, ACTIVE_PATH],
-            )
-            self.assertTrue(all(password == "fixture-password" for _, password in seen))
-            self.assertTrue(result.complete)
-
-    @unittest.skipUnless(os.name == "posix", "POSIX mode gate")
-    def test_password_file_must_be_private_on_posix(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            password_file = Path(tmp) / "opencode.password"
-            password_file.write_text("fixture-password\n", encoding="utf-8")
-            password_file.chmod(0o644)
-
-            result = observe_opencode(
-                source_id="open-main",
-                base_url=ORIGIN,
-                password_file=password_file,
-                now=T0,
-                fetch_json=lambda *args: {"version": TEST_VERSION},
-            )
-
-        self.assertFalse(result.sessions)
-        self.assertEqual(result.errors[0].code, "auth_unavailable")
-        self.assertEqual(result.health.status, SourceStatus.ERROR)
 
     def test_http_helper_maps_transport_timeout_to_unavailable(self) -> None:
         fake = FakeHTTPConnection(connect_error=TimeoutError("fixture timeout"))
@@ -2049,7 +2149,14 @@ class OpenCodeRuntimeTests(unittest.TestCase):
 
             self.assertEqual(app._remote_project_ids(), frozenset({"alpha"}))
             self.assertNotIn(unassigned.id, app._remote_project_ids())
-            self.assertEqual(app._notification_state.items, ())
+            self.assertEqual(len(app._notification_state.items), 1)
+            notification = app._notification_state.items[0]
+            self.assertIsNone(notification.project_id)
+            self.assertEqual(notification.payload_dict.get("kind"), "blocker_opened")
+            rendered = render_notification(notification, None)
+            self.assertIn("Unassigned agent needs you", rendered)
+            self.assertNotIn(unassigned.id, rendered)
+            self.assertNotIn("project-fixture", rendered)
 
     def test_pending_permission_surfaces_and_clears_on_complete_poll(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

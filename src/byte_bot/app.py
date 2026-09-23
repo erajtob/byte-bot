@@ -88,6 +88,7 @@ from byte_bot.notifications import (
     enqueue_transitions,
     fail_notification,
     next_due_notification,
+    project_notification_transitions,
     prune_notification_state,
     reauthorize_notification,
     render_notification,
@@ -935,15 +936,14 @@ class ByteApp:
                 entity_id: tuple(event_ids)
                 for entity_id, event_ids in grouped.items()
             }
-            authorized_transitions = tuple(
-                transition
-                for transition in transitions
-                if transition.project_id is None
-                or transition.project_id in authorization.allowed_projects
+            notification_transitions = project_notification_transitions(
+                transitions,
+                allowed_projects=authorization.allowed_projects,
+                unassigned_project_id=self._unassigned_project_id,
             )
             enqueue = enqueue_transitions(
                 notification_state,
-                authorized_transitions,
+                notification_transitions,
                 destination_id=TELEGRAM_DESTINATION_ID,
                 pairing_generation=pairing_generation,
                 disclosure_revision=authorization.disclosure_revision,
@@ -1142,12 +1142,10 @@ class ByteApp:
 
     def _record_opencode(self, item: _ScheduledObservation) -> None:
         assert item.source is not None
-        assert item.source.base_url is not None
         observed_at = self._utcnow()
         result = observe_opencode(
             source_id=item.source_id,
             base_url=item.source.base_url,
-            password_file=item.source.password_file,
             timeout_seconds=item.source.request_timeout_seconds,
             now=observed_at,
             project_roots=tuple(

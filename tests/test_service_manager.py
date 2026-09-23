@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
@@ -53,6 +54,61 @@ class ServiceManagerTests(unittest.TestCase):
                 home=Path("/home/alice"),
                 env={"XDG_CONFIG_HOME": "relative"},
             )
+
+    def test_missing_user_bus_env_recovers_only_same_user_private_socket(self) -> None:
+        if os.name != "posix" or not hasattr(os, "getuid"):
+            self.skipTest("POSIX user bus test")
+        uid = os.getuid()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / str(uid)
+            runtime.mkdir(mode=0o700)
+            bus = runtime / "bus"
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(str(bus))
+                resolved = manager._systemctl_environment(
+                    env={"PATH": "/usr/bin"},
+                    runtime_root=root,
+                    uid=uid,
+                )
+            finally:
+                sock.close()
+
+        self.assertEqual(resolved["XDG_RUNTIME_DIR"], str(runtime))
+        self.assertEqual(
+            resolved["DBUS_SESSION_BUS_ADDRESS"],
+            f"unix:path={bus}",
+        )
+        self.assertEqual(resolved["PATH"], "/usr/bin")
+
+    def test_explicit_user_bus_env_is_preserved(self) -> None:
+        original = {
+            "XDG_RUNTIME_DIR": "/custom/runtime",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/custom/bus",
+        }
+        self.assertEqual(manager._systemctl_environment(env=original), original)
+
+    def test_user_bus_recovery_rejects_symlink_socket(self) -> None:
+        if os.name != "posix" or not hasattr(os, "getuid"):
+            self.skipTest("POSIX user bus test")
+        uid = os.getuid()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / str(uid)
+            runtime.mkdir(mode=0o700)
+            real_bus = runtime / "real-bus"
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(str(real_bus))
+                (runtime / "bus").symlink_to(real_bus.name)
+                resolved = manager._systemctl_environment(
+                    env={}, runtime_root=root, uid=uid
+                )
+            finally:
+                sock.close()
+        self.assertNotIn("XDG_RUNTIME_DIR", resolved)
+        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", resolved)
 
     def test_exact_systemctl_argv_has_no_shell_or_user_selected_service(self) -> None:
         calls: list[tuple[list[str], dict[str, object]]] = []

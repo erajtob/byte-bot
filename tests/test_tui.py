@@ -8,7 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import Label, ListView, Static
+from textual.widgets import Button, DirectoryTree, Label, ListView, Static
 
 import byte_bot.cli as cli
 import byte_bot.tui as tui
@@ -63,6 +63,140 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertTrue(app._petting)
             self.assertIn("Byte purrs.", str(byte_widget.content))
+
+    async def test_real_dashboard_exposes_add_project_button(self) -> None:
+        scenario = select_demo_scenarios("running")[0]
+        added: list[Path] = []
+
+        def add_project(path: Path) -> str:
+            added.append(path)
+            return "Added"
+
+        app = tui.ByteTui(
+            scenario.snapshot,
+            now=scenario.viewed_at,
+            project_adder=add_project,
+            show_add_project_button=True,
+        )
+        async with app.run_test(size=(90, 26)) as pilot:
+            await pilot.pause()
+            button = app.query_one("#add-project", Button)
+            self.assertIn("Add project", str(button.label))
+            self.assertIs(app._project_adder, add_project)
+
+    async def test_project_button_hides_after_projects_exist_but_a_still_works(self) -> None:
+        scenario = select_demo_scenarios("running")[0]
+        app = tui.ByteTui(
+            scenario.snapshot,
+            now=scenario.viewed_at,
+            project_adder=lambda path: f"Added {path}",
+            show_add_project_button=False,
+        )
+        async with app.run_test(size=(90, 26)) as pilot:
+            await pilot.pause()
+            self.assertEqual(len(app.query("#add-project")), 0)
+            await pilot.press("a")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, tui.ProjectPicker)
+
+    async def test_project_button_hides_after_first_successful_add(self) -> None:
+        scenario = select_demo_scenarios("running")[0]
+        app = tui.ByteTui(
+            scenario.snapshot,
+            now=scenario.viewed_at,
+            project_adder=lambda path: f"Added {path}",
+            show_add_project_button=True,
+        )
+        async with app.run_test(size=(90, 26)) as pilot:
+            await pilot.pause()
+            self.assertEqual(len(app.query("#add-project")), 1)
+            app._project_chosen(Path.home())
+            await pilot.pause()
+            self.assertTrue(app.query_one("#add-project", Button).has_class("hidden"))
+
+    async def test_telegram_status_and_t_setup_refresh_in_place(self) -> None:
+        scenario = select_demo_scenarios("running")[0]
+        calls: list[str] = []
+
+        def setup() -> bool:
+            calls.append("setup")
+            return True
+
+        app = tui.ByteTui(
+            scenario.snapshot,
+            now=scenario.viewed_at,
+            telegram_configured=False,
+            telegram_status_loader=lambda: True,
+            telegram_setup=setup,
+        )
+        async with app.run_test(size=(100, 28)) as pilot:
+            await pilot.pause()
+            overview = app.query_one("#overview", Static)
+            self.assertIn("Telegram not configured", str(overview.content))
+            with patch.object(app, "suspend", return_value=contextlib.nullcontext()):
+                app.action_setup_telegram()
+            await pilot.pause()
+            self.assertEqual(calls, ["setup"])
+            self.assertIn("Telegram configured", str(overview.content))
+
+    async def test_t_does_not_repair_already_configured_telegram(self) -> None:
+        scenario = select_demo_scenarios("running")[0]
+        calls: list[str] = []
+        app = tui.ByteTui(
+            scenario.snapshot,
+            now=scenario.viewed_at,
+            telegram_configured=True,
+            telegram_setup=lambda: calls.append("setup") or True,
+        )
+        async with app.run_test(size=(100, 28)) as pilot:
+            await pilot.pause()
+            await pilot.press("t")
+            await pilot.pause()
+            self.assertEqual(calls, [])
+            self.assertIn(
+                "Telegram configured",
+                str(app.query_one("#overview", Static).content),
+            )
+
+    async def test_ctrl_c_quits_like_q(self) -> None:
+        scenario = select_demo_scenarios("running")[0]
+        app = tui.ByteTui(scenario.snapshot, now=scenario.viewed_at)
+        async with app.run_test(size=(90, 26)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            self.assertTrue(app._exit)
+
+    async def test_project_picker_starts_at_home_and_requires_explicit_add(self) -> None:
+        scenario = select_demo_scenarios("running")[0]
+        added: list[Path] = []
+
+        def add_project(path: Path) -> str:
+            added.append(path)
+            return "Added"
+
+        app = tui.ByteTui(
+            scenario.snapshot,
+            now=scenario.viewed_at,
+            project_adder=add_project,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("a")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, tui.ProjectPicker)
+            tree = app.screen.query_one("#project-tree", DirectoryTree)
+            self.assertEqual(tree.path, Path.home())
+            self.assertEqual(tree.root.data.path, Path.home())
+
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, tui.ProjectPicker)
+            self.assertEqual(added, [])
+
+            await pilot.click("#project-use")
+            await pilot.pause()
+            self.assertEqual(added, [Path.home()])
+            self.assertIs(app.screen, app.screen_stack[0])
 
     async def test_dashboard_demo_renders_typed_activity(self) -> None:
         scenario = dashboard_demo_scenario()
@@ -368,7 +502,10 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertFalse(app.dashboard.available)
             self.assertEqual(app.dashboard.byte.mood, tui.ByteMood.UNKNOWN)
-            self.assertIn("unreadable · UNKNOWN", str(app.query_one("#overview", Static).content))
+            self.assertIn(
+                "Status unavailable · UNKNOWN",
+                str(app.query_one("#overview", Static).content),
+            )
 
     async def test_unchanged_cache_keeps_project_widgets_mounted(self) -> None:
         running = select_demo_scenarios("running")[0]
@@ -401,6 +538,11 @@ class TuiCliTests(unittest.TestCase):
             reduced_motion=False,
             show_mascot=True,
             theme="dark",
+            project_adder=None,
+            show_add_project_button=False,
+            telegram_configured=None,
+            telegram_status_loader=None,
+            telegram_setup=None,
         ):
             captured["snapshot"] = snapshot
             captured["now"] = now
@@ -411,6 +553,11 @@ class TuiCliTests(unittest.TestCase):
             captured["reduced_motion"] = reduced_motion
             captured["show_mascot"] = show_mascot
             captured["theme"] = theme
+            captured["project_adder"] = project_adder
+            captured["show_add_project_button"] = show_add_project_button
+            captured["telegram_configured"] = telegram_configured
+            captured["telegram_status_loader"] = telegram_status_loader
+            captured["telegram_setup"] = telegram_setup
             return 0
 
         with (

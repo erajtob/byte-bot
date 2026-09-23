@@ -26,6 +26,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from byte_bot.adapters.opencode_service import (
+    ManagedOpenCodeEndpoint,
+    OpenCodeServiceDiscoveryError,
+    discover_managed_services,
+)
 from byte_bot.http_deadline import (
     bind_connection_deadline,
     read_bounded_body,
@@ -43,7 +48,6 @@ from byte_bot.model import (
     SourceStatus,
     Usage,
 )
-from byte_bot.storage import read_private_token
 
 ADAPTER_NAME = "opencode-http"
 FIELD_VERSION = "opencode-session-active-v1"
@@ -56,11 +60,14 @@ CAPABILITIES = ("sessions", "blockers", "source-health", "usage", "activity")
 MAX_RESPONSE_BYTES = 64 * 1024
 MAX_ACTIVITY_RESPONSE_BYTES = 128 * 1024
 MAX_SESSIONS = 100
-MAX_PASSWORD_BYTES = 4096
+DEFAULT_EXPLICIT_ORIGIN = "http://127.0.0.1:49375"
 INFO_PATH = "/api/info"
 GLOBAL_HEALTH_PATH = "/global/health"
 API_HEALTH_PATH = "/api/health"
 ACTIVE_PATH = "/api/session/active"
+V1_STATUS_PATH = "/session/status"
+V1_QUESTION_PATH = "/question"
+V1_SESSION_PATH_PREFIX = "/session/"
 _SESSION_LIST_QUERY = "limit=20&order=desc"
 SESSION_LIST_PATH = f"/api/session?{_SESSION_LIST_QUERY}"
 SESSION_PATH_PREFIX = "/api/session/"
@@ -68,6 +75,7 @@ PERMISSION_SUFFIX = "/permission"
 FORM_SUFFIX = "/form"
 MESSAGE_SUFFIX = "/message"
 _ACTIVITY_QUERY = "limit=2&order=desc"
+_V1_ACTIVITY_QUERY = "limit=2"
 _SESSION_ID_RE = re.compile(r"^ses[A-Za-z0-9_-]{1,125}$")
 _MAX_USAGE_SESSIONS = 16
 _MAX_INTERVENTION_SESSIONS = 16
@@ -126,20 +134,6 @@ def normalize_loopback_origin(value: str) -> str:
         raise ValueError("OpenCode URL must include an explicit port")
     literal = f"[{host.compressed}]" if host.version == 6 else host.compressed
     return f"{parsed.scheme}://{literal}:{port}"
-
-
-def _read_password(path: Path | None) -> str | None:
-    if path is None:
-        return None
-    try:
-        password = read_private_token(path, max_bytes=MAX_PASSWORD_BYTES)
-    except (OSError, ValueError) as exc:
-        raise _OpenCodeFailure(
-            "auth_unavailable", "OpenCode credential file is unavailable"
-        ) from exc
-    if "\x00" in password or "\r" in password or "\n" in password:
-        raise _OpenCodeFailure("auth_unavailable", "OpenCode credential file is invalid")
-    return password
 
 
 def _http_get_json(
@@ -294,16 +288,35 @@ def _session_message_path(session_id: str) -> str:
     return f"{SESSION_PATH_PREFIX}{session_id}{MESSAGE_SUFFIX}?{_ACTIVITY_QUERY}"
 
 
+def _v1_session_message_path(session_id: str) -> str:
+    if not _valid_session_id(session_id):
+        raise _OpenCodeFailure(
+            "malformed_session",
+            "OpenCode session entry was ignored",
+        )
+    return f"{V1_SESSION_PATH_PREFIX}{session_id}{MESSAGE_SUFFIX}?{_V1_ACTIVITY_QUERY}"
+
+
 def _route_allowed(path: str) -> bool:
     parsed = urlsplit(path)
     if parsed.scheme or parsed.netloc or parsed.fragment:
         return False
     route = parsed.path
     query = parsed.query
-    if route in {INFO_PATH, GLOBAL_HEALTH_PATH, API_HEALTH_PATH, ACTIVE_PATH}:
+    if route in {
+        INFO_PATH,
+        GLOBAL_HEALTH_PATH,
+        API_HEALTH_PATH,
+        ACTIVE_PATH,
+        V1_STATUS_PATH,
+        V1_QUESTION_PATH,
+    }:
         return not query
     if route == "/api/session":
         return query == _SESSION_LIST_QUERY
+    if route.startswith(V1_SESSION_PATH_PREFIX) and route.endswith(MESSAGE_SUFFIX):
+        native_id = route.removeprefix(V1_SESSION_PATH_PREFIX)[: -len(MESSAGE_SUFFIX)]
+        return _valid_session_id(native_id) and query == _V1_ACTIVITY_QUERY
     if not route.startswith(SESSION_PATH_PREFIX):
         return False
     remainder = route.removeprefix(SESSION_PATH_PREFIX)
@@ -337,6 +350,55 @@ def _pending_count(payload: object, *, kind: str) -> int:
             "OpenCode pending-intervention shape is unsupported",
         )
     return len(data)
+
+
+def _v1_running_data(payload: object) -> dict[str, dict[str, str]]:
+    """Normalize the bounded OpenCode 1.x session-status map."""
+    if not isinstance(payload, dict) or len(payload) > MAX_SESSIONS:
+        raise _OpenCodeFailure(
+            "malformed_v1_status",
+            "OpenCode 1.x session-status shape is unsupported",
+        )
+    running: dict[str, dict[str, str]] = {}
+    for native_id, status in payload.items():
+        if not _valid_session_id(native_id) or not isinstance(status, dict):
+            raise _OpenCodeFailure(
+                "malformed_v1_status",
+                "OpenCode 1.x session-status entry was ignored",
+            )
+        status_type = status.get("type")
+        if status_type in {"busy", "retry"}:
+            running[native_id] = {"type": "running"}
+        elif status_type != "idle":
+            raise _OpenCodeFailure(
+                "malformed_v1_status",
+                "OpenCode 1.x session-status entry was ignored",
+            )
+    return running
+
+
+def _v1_question_count(payload: object, *, native_id: str) -> int:
+    """Count only pending V1 questions tied to one validated session id."""
+    if (
+        not isinstance(payload, list)
+        or len(payload) > _MAX_PENDING_ITEMS
+        or any(not isinstance(item, dict) for item in payload)
+    ):
+        raise _OpenCodeFailure(
+            "malformed_form",
+            "OpenCode pending-input shape is unsupported",
+        )
+    count = 0
+    for item in payload:
+        session_id = item.get("sessionID")
+        if not _valid_session_id(session_id):
+            raise _OpenCodeFailure(
+                "malformed_form",
+                "OpenCode pending-input identity is unsupported",
+            )
+        if session_id == native_id:
+            count += 1
+    return count
 
 
 def _intervention_blocker(
@@ -505,6 +567,98 @@ def _message_activity(
                 source_version=ACTIVITY_FIELD_VERSION,
             )
     return None
+
+
+def _v1_message_activity(
+    payload: object,
+    *,
+    source_id: str,
+    native_id: str,
+    session_id: str,
+    observed_at: datetime,
+) -> Event | None:
+    if (
+        not isinstance(payload, list)
+        or len(payload) > _MAX_ACTIVITY_MESSAGES
+        or any(not isinstance(item, dict) for item in payload)
+    ):
+        raise _OpenCodeFailure(
+            "malformed_session_activity",
+            "OpenCode 1.x activity shape is unsupported",
+        )
+
+    normalized: list[dict[str, Any]] = []
+    for message in payload:
+        info = message.get("info")
+        parts = message.get("parts")
+        if not isinstance(info, dict) or not isinstance(parts, list):
+            raise _OpenCodeFailure(
+                "malformed_session_activity",
+                "OpenCode 1.x activity shape is unsupported",
+            )
+        role = info.get("role")
+        if role not in {"assistant", "user"}:
+            raise _OpenCodeFailure(
+                "malformed_session_activity",
+                "OpenCode 1.x activity role is unsupported",
+            )
+        normalized.append(
+            {
+                "type": role,
+                "time": info.get("time"),
+                "content": parts,
+            }
+        )
+    return _message_activity(
+        {"data": normalized},
+        source_id=source_id,
+        native_id=native_id,
+        session_id=session_id,
+        observed_at=observed_at,
+    )
+
+
+def _read_session_activity(
+    *,
+    origin: str,
+    native_id: str,
+    session_id: str,
+    source_id: str,
+    observed_at: datetime,
+    password: str | None,
+    timeout_seconds: float,
+    v1_contract: bool,
+    fetch_json: Callable[[str, str, str | None, float], Any],
+) -> Event | None:
+    payload = fetch_json(
+        origin,
+        _session_message_path(native_id),
+        password,
+        timeout_seconds,
+    )
+    activity = _message_activity(
+        payload,
+        source_id=source_id,
+        native_id=native_id,
+        session_id=session_id,
+        observed_at=observed_at,
+    )
+    if activity is not None or not v1_contract:
+        return activity
+
+    v1_payload = fetch_json(
+        origin,
+        _v1_session_message_path(native_id),
+        password,
+        timeout_seconds,
+    )
+    return _v1_message_activity(
+        v1_payload,
+        source_id=source_id,
+        native_id=native_id,
+        session_id=session_id,
+        observed_at=observed_at,
+    )
 
 
 def _usage_count(value: object) -> int:
@@ -823,7 +977,7 @@ def _server_version(
     password: str | None,
     timeout_seconds: float,
     fetch_json: Callable[[str, str, str | None, float], Any],
-) -> str:
+) -> tuple[str, bool]:
     """Read the smallest compatible OpenCode health/version contract."""
 
     fallback_codes = {"http_error", "malformed_response", "malformed_info"}
@@ -860,7 +1014,7 @@ def _server_version(
 
         version = payload.get("version")
         if _valid_version(version):
-            return version
+            return version, path == GLOBAL_HEALTH_PATH
 
         last_failure = _OpenCodeFailure(
             "malformed_info",
@@ -873,27 +1027,140 @@ def _server_version(
     )
 
 
+def _managed_server_version(
+    candidate: ManagedOpenCodeEndpoint,
+    *,
+    timeout_seconds: float,
+    fetch_json: Callable[[str, str, str | None, float], Any],
+) -> tuple[str, str]:
+    try:
+        origin = normalize_loopback_origin(candidate.url)
+    except ValueError as exc:
+        raise _OpenCodeFailure(
+            "managed_service_invalid",
+            "OpenCode managed-service registration has an invalid URL",
+        ) from exc
+    payload = fetch_json(origin, INFO_PATH, candidate.password, timeout_seconds)
+    if not isinstance(payload, dict):
+        raise _OpenCodeFailure(
+            "managed_service_stale",
+            "OpenCode managed-service registration did not match the running service",
+        )
+    version = payload.get("version")
+    pid = payload.get("pid")
+    if not _valid_version(version) or not isinstance(pid, int) or isinstance(pid, bool):
+        raise _OpenCodeFailure(
+            "managed_service_stale",
+            "OpenCode managed-service registration did not match the running service",
+        )
+    if pid != candidate.pid or (
+        candidate.version is not None and version != candidate.version
+    ):
+        raise _OpenCodeFailure(
+            "managed_service_stale",
+            "OpenCode managed-service registration did not match the running service",
+        )
+    return origin, version
+
+
+def _resolve_connection(
+    *,
+    base_url: str | None,
+    timeout_seconds: float,
+    fetch_json: Callable[[str, str, str | None, float], Any],
+    discover_services: Callable[[], tuple[ManagedOpenCodeEndpoint, ...]],
+) -> tuple[str, str | None, str, bool]:
+    explicit_failure: _OpenCodeFailure | None = None
+    if base_url is not None:
+        origin = normalize_loopback_origin(base_url)
+        try:
+            version, v1_contract = _server_version(
+                origin=origin,
+                password=None,
+                timeout_seconds=timeout_seconds,
+                fetch_json=fetch_json,
+            )
+        except _OpenCodeFailure as exc:
+            if exc.code not in {
+                "unauthorized",
+                "unavailable",
+                "http_error",
+                "malformed_response",
+            }:
+                raise
+            explicit_failure = exc
+        else:
+            return origin, None, version, v1_contract
+
+    try:
+        candidates = discover_services()
+    except OpenCodeServiceDiscoveryError as exc:
+        raise _OpenCodeFailure(exc.code, exc.message) from exc
+
+    managed_failures: list[_OpenCodeFailure] = []
+    for candidate in candidates:
+        try:
+            origin, version = _managed_server_version(
+                candidate,
+                timeout_seconds=timeout_seconds,
+                fetch_json=fetch_json,
+            )
+        except _OpenCodeFailure as exc:
+            managed_failures.append(exc)
+            continue
+        return origin, candidate.password, version, False
+
+    if explicit_failure is not None:
+        raise explicit_failure
+    if managed_failures:
+        raise managed_failures[0]
+
+    # A source with no explicit URL is the normal managed-V2 setup. If no
+    # registration exists, retain one deterministic V1 compatibility endpoint.
+    if base_url is None:
+        try:
+            version, v1_contract = _server_version(
+                origin=DEFAULT_EXPLICIT_ORIGIN,
+                password=None,
+                timeout_seconds=timeout_seconds,
+                fetch_json=fetch_json,
+            )
+        except _OpenCodeFailure as exc:
+            if exc.code == "unauthorized":
+                raise
+            raise _OpenCodeFailure(
+                "managed_service_unavailable",
+                "No running OpenCode managed service or V1 compatibility endpoint was discovered",
+            ) from exc
+        return DEFAULT_EXPLICIT_ORIGIN, None, version, v1_contract
+
+    raise _OpenCodeFailure(
+        "managed_service_unavailable",
+        "No running OpenCode managed service was discovered",
+    )
+
+
 def observe_opencode(
     *,
     source_id: str,
-    base_url: str,
-    password_file: Path | None = None,
+    base_url: str | None,
     timeout_seconds: float = 3.0,
     now: datetime | None = None,
     project_roots: tuple[tuple[str, str], ...] = (),
     fetch_json: Callable[[str, str, str | None, float], Any] = _http_get_json,
+    discover_services: Callable[[], tuple[ManagedOpenCodeEndpoint, ...]] = (
+        discover_managed_services
+    ),
 ) -> OpenCodeObservation:
     """Observe compatible OpenCode active-session contracts with bounded reads."""
     observed_at = now or datetime.now(UTC)
     version: str | None = None
     try:
-        origin = normalize_loopback_origin(base_url)
-        password = _read_password(password_file)
-        version = _server_version(
-            origin=origin,
-            password=password,
+        origin, password, version, v1_contract = _resolve_connection(
+            base_url=base_url,
             timeout_seconds=timeout_seconds,
             fetch_json=fetch_json,
+            discover_services=discover_services,
         )
         active = fetch_json(origin, ACTIVE_PATH, password, timeout_seconds)
         if not isinstance(active, dict) or "data" not in active:
@@ -913,6 +1180,20 @@ def observe_opencode(
                 "OpenCode active-session limit exceeded",
             )
 
+        v1_status_failure: _OpenCodeFailure | None = None
+        if not data and v1_contract:
+            try:
+                v1_status = fetch_json(
+                    origin,
+                    V1_STATUS_PATH,
+                    password,
+                    timeout_seconds,
+                )
+                data = _v1_running_data(v1_status)
+            except _OpenCodeFailure as exc:
+                if exc.code not in {"http_error", "malformed_response"}:
+                    v1_status_failure = exc
+
         sessions: list[Session] = []
         blockers: list[Blocker] = []
         events: list[Event] = []
@@ -922,6 +1203,16 @@ def observe_opencode(
         metadata_attempts = 0
         intervention_attempts = 0
         activity_attempts = 0
+        v1_questions_loaded = False
+        v1_questions: object = None
+        if v1_status_failure is not None:
+            errors.append(
+                CollectionError(
+                    code=v1_status_failure.code,
+                    message=v1_status_failure.message,
+                    source_id=source_id,
+                )
+            )
 
         if not data and project_roots:
             try:
@@ -955,18 +1246,16 @@ def observe_opencode(
                         break
                     activity_attempts += 1
                     try:
-                        activity_payload = fetch_json(
-                            origin,
-                            _session_message_path(session.native_id),
-                            password,
-                            timeout_seconds,
-                        )
-                        activity = _message_activity(
-                            activity_payload,
-                            source_id=source_id,
+                        activity = _read_session_activity(
+                            origin=origin,
                             native_id=session.native_id,
                             session_id=session.id,
+                            source_id=source_id,
                             observed_at=observed_at,
+                            password=password,
+                            timeout_seconds=timeout_seconds,
+                            v1_contract=v1_contract,
+                            fetch_json=fetch_json,
                         )
                     except _OpenCodeFailure as exc:
                         if exc.code not in {
@@ -1093,6 +1382,7 @@ def observe_opencode(
                     ("permission", PERMISSION_SUFFIX),
                     ("form", FORM_SUFFIX),
                 ):
+                    pending_error: _OpenCodeFailure | None = None
                     try:
                         pending = fetch_json(
                             origin,
@@ -1101,26 +1391,55 @@ def observe_opencode(
                             timeout_seconds,
                         )
                         count = _pending_count(pending, kind=kind)
-                        intervention_observed = True
-                        if count:
-                            lifecycle = Lifecycle.BLOCKED
-                            blockers.append(
-                                _intervention_blocker(
-                                    source_id=source_id,
-                                    native_id=native_id,
-                                    session_id=session_id,
-                                    project_id=project_id,
-                                    kind=kind,
-                                    observed_at=observed_at,
-                                )
-                            )
                     except _OpenCodeFailure as exc:
+                        pending_error = exc
+                        if v1_contract and kind == "form" and exc.code in {
+                            "http_error",
+                            "malformed_response",
+                            "malformed_form",
+                        }:
+                            try:
+                                if not v1_questions_loaded:
+                                    v1_questions = fetch_json(
+                                        origin,
+                                        V1_QUESTION_PATH,
+                                        password,
+                                        timeout_seconds,
+                                    )
+                                    v1_questions_loaded = True
+                                count = _v1_question_count(
+                                    v1_questions,
+                                    native_id=native_id,
+                                )
+                            except _OpenCodeFailure as fallback_exc:
+                                if fallback_exc.code not in {
+                                    "http_error",
+                                    "malformed_response",
+                                }:
+                                    pending_error = fallback_exc
+                            else:
+                                pending_error = None
+                    if pending_error is not None:
                         interventions_complete = False
                         errors.append(
                             CollectionError(
-                                code=exc.code,
-                                message=exc.message,
+                                code=pending_error.code,
+                                message=pending_error.message,
                                 source_id=source_id,
+                            )
+                        )
+                        continue
+                    intervention_observed = True
+                    if count:
+                        lifecycle = Lifecycle.BLOCKED
+                        blockers.append(
+                            _intervention_blocker(
+                                source_id=source_id,
+                                native_id=native_id,
+                                session_id=session_id,
+                                project_id=project_id,
+                                kind=kind,
+                                observed_at=observed_at,
                             )
                         )
             else:
@@ -1139,18 +1458,16 @@ def observe_opencode(
             if lifecycle is Lifecycle.RUNNING and activity_attempts < _MAX_ACTIVITY_SESSIONS:
                 activity_attempts += 1
                 try:
-                    activity_payload = fetch_json(
-                        origin,
-                        _session_message_path(native_id),
-                        password,
-                        timeout_seconds,
-                    )
-                    activity = _message_activity(
-                        activity_payload,
-                        source_id=source_id,
+                    activity = _read_session_activity(
+                        origin=origin,
                         native_id=native_id,
                         session_id=session_id,
+                        source_id=source_id,
                         observed_at=observed_at,
+                        password=password,
+                        timeout_seconds=timeout_seconds,
+                        v1_contract=v1_contract,
+                        fetch_json=fetch_json,
                     )
                 except _OpenCodeFailure as exc:
                     errors.append(

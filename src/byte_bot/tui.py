@@ -6,11 +6,13 @@ import os
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 
 from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Label, ListItem, ListView, Static
+from textual.screen import ModalScreen
+from textual.widgets import Button, DirectoryTree, Label, ListItem, ListView, Static
 
 from byte_bot.model import Freshness, Snapshot
 from byte_bot.presentation import (
@@ -174,13 +176,23 @@ def _recent_text(project: ProjectSummary) -> str:
     )
 
 
-def _overview_text(model: DashboardModel, *, cache_error: bool = False) -> str:
+def _overview_text(
+    model: DashboardModel,
+    *,
+    cache_error: bool = False,
+    telegram_configured: bool | None = None,
+) -> str:
+    telegram = (
+        ""
+        if telegram_configured is None
+        else " · Telegram configured"
+        if telegram_configured
+        else " · Telegram not configured"
+    )
     if not model.available:
-        reason = "unreadable" if cache_error else "unavailable"
-        return (
-            f"Cached snapshot {reason} · UNKNOWN\n"
-            "Run byte-bot locally to collect status, or launch the synthetic demo."
-        )
+        if cache_error:
+            return f"Status unavailable · UNKNOWN{telegram}\nByte could not read local status."
+        return f"Waiting for status · UNKNOWN{telegram}\nByte is starting local monitoring."
     health = _counts_text(model.source_health_counts, empty="UNKNOWN")
     age = model.age_seconds if model.age_seconds is not None else 0
     noun = "project" if model.project_count == 1 else "projects"
@@ -198,21 +210,74 @@ def _overview_text(model: DashboardModel, *, cache_error: bool = False) -> str:
     if model.error_count or model.warning_count:
         collection = f" · collect {model.error_count}E/{model.warning_count}W"
     return (
-        f"byte-bot  {model.machine_name}  · cached {_age_text(age)}\n"
+        f"byte-bot  {model.machine_name}  · updated {_age_text(age)}{telegram}\n"
         f"{model.project_count} {noun} · {headline} · blockers {blockers} · src {health}"
         f"{collection}"
     )
+
+
+class ProjectPicker(ModalScreen[Path | None]):
+    """Local directory picker for an explicit Add project action."""
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    CSS = """
+    ProjectPicker {
+        align: center middle;
+        background: $background 70%;
+    }
+    #project-picker {
+        width: 80%;
+        height: 80%;
+        border: round $accent;
+        padding: 1 2;
+        background: $surface;
+    }
+    #project-tree {
+        height: 1fr;
+        margin: 1 0;
+    }
+    #project-actions {
+        height: auto;
+    }
+    #project-use, #project-cancel {
+        width: auto;
+        margin-right: 1;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="project-picker"):
+            yield Static("Add project")
+            yield Static("Open folders, then add the highlighted folder.")
+            yield DirectoryTree(Path.home(), id="project-tree")
+            with Horizontal(id="project-actions"):
+                yield Button("Add this folder", id="project-use", variant="primary")
+                yield Button("Cancel", id="project-cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "project-use":
+            node = self.query_one("#project-tree", DirectoryTree).cursor_node
+            if node is not None and node.data is not None:
+                self.dismiss(node.data.path)
+        elif event.button.id == "project-cancel":
+            self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class ByteTui(App[None]):
     """Thin UI layer over the pure DashboardModel."""
 
     TITLE = "byte-bot"
-    SUB_TITLE = "cached read-only status"
+    SUB_TITLE = "local agent status"
     BINDINGS = [
         ("q", "quit", "Quit"),
+        ("ctrl+c", "quit", "Quit"),
         ("?", "toggle_help", "Help"),
         ("p", "pet_byte", "Pet Byte"),
+        ("a", "add_project", "Add project"),
+        ("t", "setup_telegram", "Telegram"),
         ("j", "next_project", "Next"),
         ("k", "previous_project", "Previous"),
         ("enter", "inspect_project", "Inspect"),
@@ -262,6 +327,7 @@ class ByteTui(App[None]):
         height: auto;
     }
     #projects { border-title-color: #A78BFA; max-height: 9; }
+    #add-project { width: auto; margin: 0 0 1 1; }
     #agents { border-title-color: #67E8F9; max-height: 11; }
     #worktree { border-title-color: #A78BFA; max-height: 7; }
     #checks { border-title-color: #4ADE80; max-height: 9; }
@@ -383,6 +449,11 @@ class ByteTui(App[None]):
         reduced_motion: bool = False,
         show_mascot: bool = True,
         theme: str = "dark",
+        project_adder: Callable[[Path], str] | None = None,
+        show_add_project_button: bool = False,
+        telegram_configured: bool | None = None,
+        telegram_status_loader: Callable[[], bool] | None = None,
+        telegram_setup: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         if refresh_interval_seconds <= 0:
@@ -407,11 +478,34 @@ class ByteTui(App[None]):
         self._selected_project = 0
         self._layout_mode = "wide"
         self._inspect_mode = False
+        self._project_adder = project_adder
+        self._show_add_project_button = show_add_project_button
+        self._telegram_configured = telegram_configured
+        self._telegram_status_loader = telegram_status_loader
+        self._telegram_setup = telegram_setup
+
+    def _key_legend(self, mode: str) -> str:
+        parts: list[str] = []
+        if self._project_adder is not None:
+            parts.append("a add" if mode == "narrow" else "a add project")
+        if self._telegram_setup is not None:
+            parts.append("t Telegram")
+        if mode == "narrow":
+            parts.extend(("j/k", "Enter", "Esc", "q/^C"))
+        else:
+            parts.extend(("j/k move", "Enter inspect", "Esc back", "q/Ctrl+C quit"))
+        return " · ".join(parts)
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="masthead", classes="wide"):
             yield Static(
-                _safe_tui_text(_overview_text(self.dashboard, cache_error=self._cache_error)),
+                _safe_tui_text(
+                    _overview_text(
+                        self.dashboard,
+                        cache_error=self._cache_error,
+                        telegram_configured=self._telegram_configured,
+                    )
+                ),
                 id="overview",
                 markup=False,
             )
@@ -452,6 +546,8 @@ class ByteTui(App[None]):
         with Horizontal(id="main", classes="wide"):
             with Vertical(id="left-column"):
                 yield projects
+                if self._project_adder is not None and self._show_add_project_button:
+                    yield Button("+ Add project", id="add-project")
                 yield agents
                 yield worktree
             with Vertical(id="right-column"):
@@ -460,12 +556,12 @@ class ByteTui(App[None]):
                 yield recent
 
         yield Static(
-            "j/k move · Enter inspect · Esc back · p pet · ? help · q quit",
+            self._key_legend("wide"),
             id="keys",
             markup=False,
         )
         yield Static(
-            "Cached read-only UI · navigation never executes a project source.",
+            "Local status · project changes stay on this machine.",
             id="help",
             classes="hidden",
             markup=False,
@@ -561,7 +657,11 @@ class ByteTui(App[None]):
 
         self._update_static(
             "#overview",
-            _overview_text(self.dashboard, cache_error=self._cache_error),
+            _overview_text(
+                self.dashboard,
+                cache_error=self._cache_error,
+                telegram_configured=self._telegram_configured,
+            ),
         )
         if snapshot_changed:
             await self._rebuild_project_list(selected_project_id)
@@ -580,11 +680,7 @@ class ByteTui(App[None]):
                 widget.remove_class(name)
             widget.add_class(mode)
         keys = self.query_one("#keys", Static)
-        keys.update(
-            "j/k · Enter · Esc · p pet · ? · q"
-            if mode == "narrow"
-            else "j/k move · Enter inspect · Esc back · p pet · ? help · q quit"
-        )
+        keys.update(self._key_legend(mode))
         self._layout_mode = mode
 
     def _current_project(self) -> ProjectSummary | None:
@@ -663,6 +759,72 @@ class ByteTui(App[None]):
         self._petting = False
         self._render_byte()
 
+    def _render_overview(self) -> None:
+        self._update_static(
+            "#overview",
+            _overview_text(
+                self.dashboard,
+                cache_error=self._cache_error,
+                telegram_configured=self._telegram_configured,
+            ),
+        )
+
+    def action_setup_telegram(self) -> None:
+        if self._telegram_setup is None:
+            return
+        if self._telegram_configured:
+            self.notify("Telegram is already configured.", title="Telegram")
+            return
+
+        try:
+            with self.suspend():
+                success = self._telegram_setup()
+        except Exception as exc:
+            self.notify(
+                _safe_tui_text(str(exc)),
+                title="Telegram setup failed",
+                severity="error",
+            )
+            return
+
+        if self._telegram_status_loader is not None:
+            try:
+                self._telegram_configured = self._telegram_status_loader()
+            except Exception:
+                self._telegram_configured = bool(success)
+        elif success:
+            self._telegram_configured = True
+
+        self._render_overview()
+        if self._telegram_configured:
+            self.notify("Telegram configured.", title="Telegram")
+        else:
+            self.notify("Telegram setup was not completed.", title="Telegram")
+
+    def action_add_project(self) -> None:
+        if self._project_adder is None:
+            return
+        self.push_screen(ProjectPicker(), self._project_chosen)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "add-project":
+            self.action_add_project()
+
+    def _project_chosen(self, path: Path | None) -> None:
+        if path is None or self._project_adder is None:
+            return
+        try:
+            message = self._project_adder(path)
+        except Exception as exc:
+            self.notify(_safe_tui_text(str(exc)), title="Project not added", severity="error")
+            return
+        self.notify(_safe_tui_text(message), title="Project added")
+        self._show_add_project_button = False
+        for button in self.query("#add-project"):
+            button.add_class("hidden")
+        if self._snapshot_loader is not None:
+            self.set_timer(1.0, self._refresh_from_cache)
+
     def action_pet_byte(self) -> None:
         if not self.show_mascot:
             return
@@ -715,12 +877,17 @@ def run_tui(
     reduced_motion: bool = False,
     show_mascot: bool = True,
     theme: str = "dark",
+    project_adder: Callable[[Path], str] | None = None,
+    show_add_project_button: bool = False,
+    telegram_configured: bool | None = None,
+    telegram_status_loader: Callable[[], bool] | None = None,
+    telegram_setup: Callable[[], bool] | None = None,
 ) -> int:
     """Run the interactive shell; never collect or execute a project source."""
     if require_tty and (not sys.stdout.isatty() or os.environ.get("TERM", "").lower() == "dumb"):
         print(
             "Interactive TUI unavailable in this terminal. "
-            "Use byte-bot status for plain cached output.",
+            "Use byte-bot status for plain output.",
             file=sys.stderr,
         )
         return 2
@@ -734,5 +901,10 @@ def run_tui(
         reduced_motion=reduced_motion,
         show_mascot=show_mascot,
         theme=theme,
+        project_adder=project_adder,
+        show_add_project_button=show_add_project_button,
+        telegram_configured=telegram_configured,
+        telegram_status_loader=telegram_status_loader,
+        telegram_setup=telegram_setup,
     ).run()
     return 0

@@ -58,6 +58,50 @@ def _safe_text(value: str) -> str:
     return cleaned[:_MANAGER_OUTPUT_MAX].strip()
 
 
+def _systemctl_environment(
+    *,
+    env: Mapping[str, str] | None = None,
+    runtime_root: Path | None = None,
+    uid: int | None = None,
+) -> dict[str, str]:
+    """Return a safe same-user environment for systemctl --user.
+
+    Some login/sudo shells omit the usual user-bus variables even while the
+    same user's systemd manager is alive. Recover only the conventional
+    /run/user/<uid>/bus path after validating ownership and file types.
+    """
+
+    source = os.environ if env is None else env
+    resolved = dict(source)
+    if resolved.get("XDG_RUNTIME_DIR") or resolved.get("DBUS_SESSION_BUS_ADDRESS"):
+        return resolved
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        return resolved
+
+    current_uid = os.getuid() if uid is None else uid
+    root = Path("/run/user") if runtime_root is None else Path(runtime_root)
+    runtime = root / str(current_uid)
+    bus = runtime / "bus"
+    try:
+        runtime_stat = runtime.lstat()
+        bus_stat = bus.lstat()
+    except OSError:
+        return resolved
+
+    if runtime.is_symlink() or bus.is_symlink():
+        return resolved
+    if not stat.S_ISDIR(runtime_stat.st_mode):
+        return resolved
+    if runtime_stat.st_uid != current_uid or runtime_stat.st_mode & 0o022:
+        return resolved
+    if not stat.S_ISSOCK(bus_stat.st_mode) or bus_stat.st_uid != current_uid:
+        return resolved
+
+    resolved["XDG_RUNTIME_DIR"] = str(runtime)
+    resolved["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    return resolved
+
+
 def _systemctl(*args: str) -> subprocess.CompletedProcess[str]:
     argv = ["systemctl", "--user", *args]
     try:
@@ -68,6 +112,7 @@ def _systemctl(*args: str) -> subprocess.CompletedProcess[str]:
             text=True,
             timeout=SYSTEMCTL_TIMEOUT_SECONDS,
             check=False,
+            env=_systemctl_environment(),
         )
     except FileNotFoundError as exc:
         raise ServiceManagerError("systemctl is not installed") from exc

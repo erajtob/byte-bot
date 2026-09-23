@@ -154,6 +154,25 @@ class ReducerSequenceTests(unittest.TestCase):
         self.assertEqual(ReducerState.from_dict(result.state.to_dict()), result.state)
         self.assertNotIn("sanitized summary", str(result.state.to_dict()))
 
+    def test_blocker_transition_correlates_to_session_without_summary(self) -> None:
+        state = reduce(
+            ReducerState(),
+            sessions=(session(Lifecycle.RUNNING, 0),),
+            blockers=(),
+        ).state
+        result = reduce(
+            state,
+            sessions=(session(Lifecycle.BLOCKED, 1),),
+            blockers=(blocker(resolved=False, seconds=1),),
+        )
+        opened = next(
+            item
+            for item in result.transitions
+            if item.kind is TransitionKind.BLOCKER_OPENED
+        )
+        self.assertEqual(opened.related_entity_id, "session-1")
+        self.assertNotIn("sanitized summary", str(opened))
+
     def test_ordered_lifecycle_sequence_keeps_freshness_independent(self) -> None:
         state = reduce(
             ReducerState(),
