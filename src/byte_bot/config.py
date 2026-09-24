@@ -14,7 +14,16 @@ from byte_bot.adapters.codex_exec_jsonl import (
     SUPPORTED_VERSION as CODEX_SUPPORTED_VERSION,
 )
 from byte_bot.adapters.opencode_http import normalize_loopback_origin
-from byte_bot.storage import CONFIG_MAX_BYTES, write_private_json
+from byte_bot.adapters.opencode_service import (
+    OpenCodeServiceDiscoveryError,
+    discover_managed_services,
+)
+from byte_bot.storage import (
+    CONFIG_MAX_BYTES,
+    remove_private_file,
+    validate_private_file,
+    write_private_json,
+)
 
 SCHEMA_V1 = 1
 SCHEMA_V2 = 2
@@ -207,7 +216,6 @@ class SourceConfig:
     telegram_agents_command: tuple[str, ...] = ()
     telegram_notification_command: tuple[str, ...] = ()
     base_url: str | None = None
-    password_file: Path | None = None
     request_timeout_seconds: float = 3.0
     source_version: str | None = None
 
@@ -304,7 +312,6 @@ V2_SOURCE_BASE_KEYS = {
 V2_STRUCTURED_SOURCE_KEYS = V2_SOURCE_BASE_KEYS | {"path", "format"}
 V2_OPENCODE_SOURCE_KEYS = V2_SOURCE_BASE_KEYS | {
     "base_url",
-    "password_file",
     "request_timeout_seconds",
 }
 V2_CODEX_SOURCE_KEYS = V2_SOURCE_BASE_KEYS | {"path", "version"}
@@ -652,14 +659,11 @@ def _v2_source(
         )
 
     if adapter == "opencode-http":
-        if "base_url" not in raw:
-            raise ValueError(f"{field} opencode-http requires base_url")
-        base_url = normalize_loopback_origin(
-            _required_text(raw["base_url"], f"{field}.base_url")
-        )
-        password_file = (
-            _absolute_file(raw["password_file"], f"{field}.password_file")
-            if "password_file" in raw
+        base_url = (
+            normalize_loopback_origin(
+                _required_text(raw["base_url"], f"{field}.base_url")
+            )
+            if "base_url" in raw
             else None
         )
         request_timeout = _bounded_number(
@@ -675,7 +679,6 @@ def _v2_source(
             interval_seconds=interval,
             stale_after_seconds=stale,
             base_url=base_url,
-            password_file=password_file,
             request_timeout_seconds=request_timeout,
         )
 
@@ -1008,6 +1011,192 @@ def _read_config_object(path: Path) -> dict[str, Any]:
     return _expect_object(raw_value, "config")
 
 
+LEGACY_OPENCODE_PASSWORD_FILENAME = "opencode.password"
+
+
+def _legacy_opencode_password_path(config_file: Path) -> Path:
+    return Path(config_file).parent / LEGACY_OPENCODE_PASSWORD_FILENAME
+
+
+def _same_lexical_path(left: Path, right: Path) -> bool:
+    return Path(os.path.abspath(left)) == Path(os.path.abspath(right))
+
+
+def _migrate_legacy_opencode_auth_raw(
+    raw: dict[str, Any],
+    *,
+    config_file: Path,
+    allow_absolute_token_file: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Project Byte's obsolete OpenCode credential config into managed V2."""
+
+    if raw.get("schema", SCHEMA_V1) != SCHEMA_V2:
+        return raw, False
+    sources = raw.get("sources")
+    if not isinstance(sources, list):
+        return raw, False
+
+    expected = _legacy_opencode_password_path(config_file)
+    projected_sources: list[Any] = []
+    changed = False
+    for index, item in enumerate(sources):
+        if not isinstance(item, dict) or item.get("adapter") != "opencode-http":
+            projected_sources.append(item)
+            continue
+        if "password_file" not in item:
+            projected_sources.append(item)
+            continue
+
+        value = item.get("password_file")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                f"sources[{index}].password_file is obsolete and cannot be migrated safely"
+            )
+        configured = Path(value).expanduser()
+        if not configured.is_absolute() or not _same_lexical_path(configured, expected):
+            raise ValueError(
+                "OpenCode password_file is no longer supported. "
+                "Byte will not delete or reuse an external credential file; "
+                "remove that legacy setting and use managed OpenCode discovery."
+            )
+
+        migrated = dict(item)
+        migrated.pop("password_file", None)
+        migrated.pop("base_url", None)
+        projected_sources.append(migrated)
+        changed = True
+
+    if not changed:
+        return raw, False
+
+    projected = dict(raw)
+    projected["sources"] = projected_sources
+    parse_config(
+        projected,
+        allow_absolute_token_file=allow_absolute_token_file,
+    )
+    return projected, True
+
+
+def migrate_legacy_opencode_auth(
+    path: Path | None = None,
+    *,
+    allow_absolute_token_file: bool = False,
+) -> bool:
+    """Remove Byte's obsolete OpenCode credential config/file once, safely."""
+
+    config_file = config_path() if path is None else Path(path)
+    if not config_file.exists():
+        return False
+
+    raw = _read_config_object(config_file)
+    projected, changed = _migrate_legacy_opencode_auth_raw(
+        raw,
+        config_file=config_file,
+        allow_absolute_token_file=allow_absolute_token_file,
+    )
+    legacy_secret = _legacy_opencode_password_path(config_file)
+
+    secret_exists = validate_private_file(legacy_secret)
+    if changed:
+        write_private_json(config_file, projected)
+    else:
+        # Never delete even an orphaned legacy secret unless the current config
+        # is itself valid under the new runtime contract.
+        parse_config(
+            raw,
+            allow_absolute_token_file=allow_absolute_token_file,
+        )
+    removed = remove_private_file(legacy_secret) if secret_exists else False
+    return changed or removed
+
+
+def migrate_matching_opencode_base_url(
+    path: Path | None = None,
+    *,
+    allow_absolute_token_file: bool = False,
+) -> bool:
+    """Move a matching explicit OpenCode V2 URL to managed local discovery.
+
+    This is deliberately opportunistic. A fixed loopback URL is removed only
+    when a safely validated same-user managed-service registration advertises
+    the exact same normalized origin. Explicit V1/custom endpoints remain
+    untouched when no matching managed registration is available.
+    """
+
+    config_file = config_path() if path is None else Path(path)
+    if not config_file.exists():
+        return False
+
+    raw = _read_config_object(config_file)
+    if raw.get("schema", SCHEMA_V1) != SCHEMA_V2:
+        return False
+    sources = raw.get("sources")
+    if not isinstance(sources, list):
+        return False
+
+    candidates = [
+        item
+        for item in sources
+        if isinstance(item, dict)
+        and item.get("adapter") == "opencode-http"
+        and "password_file" not in item
+        and isinstance(item.get("base_url"), str)
+    ]
+    if not candidates:
+        return False
+
+    try:
+        endpoints = discover_managed_services()
+    except (OpenCodeServiceDiscoveryError, OSError, ValueError):
+        return False
+    if not endpoints:
+        return False
+
+    managed_origins: set[str] = set()
+    for endpoint in endpoints:
+        try:
+            managed_origins.add(normalize_loopback_origin(endpoint.url))
+        except ValueError:
+            continue
+    if not managed_origins:
+        return False
+
+    changed = False
+    projected_sources: list[Any] = []
+    for item in sources:
+        if (
+            isinstance(item, dict)
+            and item.get("adapter") == "opencode-http"
+            and "password_file" not in item
+            and isinstance(item.get("base_url"), str)
+        ):
+            try:
+                configured_origin = normalize_loopback_origin(item["base_url"])
+            except ValueError:
+                projected_sources.append(item)
+                continue
+            if configured_origin in managed_origins:
+                migrated = dict(item)
+                migrated.pop("base_url", None)
+                projected_sources.append(migrated)
+                changed = True
+                continue
+        projected_sources.append(item)
+
+    if not changed:
+        return False
+
+    projected = dict(raw)
+    projected["sources"] = projected_sources
+    parse_config(
+        projected,
+        allow_absolute_token_file=allow_absolute_token_file,
+    )
+    write_private_json(config_file, projected)
+    return True
+
+
 def parse_config(
     raw: dict[str, Any],
     *,
@@ -1034,6 +1223,10 @@ def load_config(
     allow_absolute_token_file: bool = False,
 ) -> Config:
     path = config_path() if path is None else path
+    migrate_legacy_opencode_auth(
+        path,
+        allow_absolute_token_file=allow_absolute_token_file,
+    )
     return parse_config(
         _read_config_object(path),
         allow_absolute_token_file=allow_absolute_token_file,

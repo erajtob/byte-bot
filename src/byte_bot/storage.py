@@ -129,6 +129,35 @@ def _validate_existing_for_write(path: Path) -> None:
     _check_private_file_stat(st, path)
 
 
+def validate_private_file(path: Path) -> bool:
+    """Validate an existing same-user private regular file without reading it."""
+
+    path = Path(path)
+    if not os.path.lexists(path):
+        return False
+    _reject_symlink(path)
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise PermissionError(f"cannot stat private file {path}: {exc}") from exc
+    _check_private_file_stat(st, path)
+    return True
+
+
+def remove_private_file(path: Path) -> bool:
+    """Remove an owned private file without following symlinks."""
+
+    path = Path(path)
+    if not validate_private_file(path):
+        return False
+    try:
+        os.unlink(path)
+    except OSError as exc:
+        raise PermissionError(f"cannot remove private file {path}: {exc}") from exc
+    _fsync_dir(path.parent)
+    return True
+
+
 def _read_bounded_fd(fd: int, max_bytes: int) -> bytes:
     chunks: list[bytes] = []
     remaining = max_bytes + 1

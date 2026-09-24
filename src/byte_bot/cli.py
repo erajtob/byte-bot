@@ -19,6 +19,10 @@ from byte_bot.adapters.legacy import (
     DESTINATION_ID,
     legacy_source_id,
 )
+from byte_bot.adapters.opencode_service import (
+    OpenCodeServiceDiscoveryError,
+    discover_managed_services,
+)
 from byte_bot.app import (
     PAIR_EXPIRY_SECONDS,
     PAIR_MAX_ATTEMPTS,
@@ -35,6 +39,8 @@ from byte_bot.config import (
     config_path,
     configured_token_path,
     load_config,
+    migrate_legacy_opencode_auth,
+    migrate_matching_opencode_base_url,
     parse_config,
     require_secret_storage_supported,
     state_path,
@@ -58,7 +64,6 @@ from byte_bot.migration import (
 from byte_bot.mobile import CachedQueryVerb, route_cached_query
 from byte_bot.model import Snapshot, Usage, snapshot_to_dict
 from byte_bot.onboarding import (
-    DEFAULT_OPENCODE_ORIGIN,
     LocalProjectChoice,
     add_local_project,
     add_opencode_source,
@@ -66,7 +71,6 @@ from byte_bot.onboarding import (
     inspect_journal_file,
     inspect_workspace_root,
     is_cancel,
-    opencode_origin,
     parse_exact_argv,
     preview_local_config,
     project_id,
@@ -98,6 +102,7 @@ from byte_bot.storage import (
     acquire_state_lock,
     load_json,
     read_private_token,
+    validate_private_file,
     write_private_json,
     write_private_text,
 )
@@ -202,6 +207,25 @@ def _local_setup_input(prompt: str) -> str:
     return value
 
 
+def _opencode_setup_available() -> bool:
+    """Return whether bounded local metadata indicates OpenCode is available."""
+
+    try:
+        if discover_managed_services():
+            return True
+    except (OpenCodeServiceDiscoveryError, OSError):
+        pass
+
+    try:
+        result = discover(default_scope())
+    except OSError:
+        return False
+    return any(
+        candidate.key == "tool:opencode" and candidate.state.value == "found"
+        for candidate in result.candidates
+    )
+
+
 def _print_setup_discovery_hints() -> None:
     result = discover(default_scope())
     found = [
@@ -245,7 +269,7 @@ def _choose_local_source() -> str:
         print("  2. Exact read-only status command")
         print("  3. Existing journal file")
         print("  4. Exact command + existing journal file")
-        print("  5. Existing OpenCode service (machine-wide, read-only)")
+        print("  5. OpenCode (automatic local discovery, read-only)")
         choice = _local_setup_input("Choose 1-5 [1]: ").strip() or "1"
         if choice in {"1", "2", "3", "4", "5"}:
             return choice
@@ -272,20 +296,222 @@ def _prompt_journal() -> Path:
             print(f"Journal not accepted: {exc}")
 
 
-def _prompt_opencode_origin() -> str:
-    print(
-        "Byte will use fixed read-only metadata GETs from an already-running "
-        "OpenCode service."
-    )
-    print("Setup will not start or contact OpenCode.")
-    while True:
-        value = _local_setup_input(
-            f"Loopback OpenCode endpoint [{DEFAULT_OPENCODE_ORIGIN}]: "
-        ).strip()
+
+def _write_local_config(target: dict[str, object], original_bytes: bytes | None) -> None:
+    """Write one validated local config transaction without running a source."""
+
+    cfg = config_path()
+    parse_config(target)
+    state_file = state_path()
+    lock = acquire_state_lock(state_file)
+    with lock:
+        if original_bytes is None:
+            if cfg.exists():
+                raise RuntimeError("config changed while this action was open")
+        elif not cfg.exists() or cfg.read_bytes() != original_bytes:
+            raise RuntimeError("config changed while this action was open")
+        write_private_json(cfg, target)
+        load_config(cfg)
+
+
+def _service_active() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        return read_service_state().active_state == "active"
+    except Exception:
+        return False
+
+
+def _ensure_background_service() -> bool:
+    """Install/start Byte's own user service where that platform is supported."""
+
+    if not sys.platform.startswith("linux"):
+        return False
+    preview = _current_systemd_preview()
+    validation = validate_systemd_user_unit(preview.unit)
+    if validation.available and not validation.ok:
+        raise RuntimeError(validation.detail)
+    ensure_user_manager()
+    install_unit_file(systemd_user_unit_path(), preview.unit)
+    daemon_reload()
+    enable_service()
+    start_service()
+    return True
+
+
+def _wait_for_snapshot(*, timeout_seconds: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
         try:
-            return opencode_origin(value or DEFAULT_OPENCODE_ORIGIN)
-        except ValueError as exc:
-            print(f"OpenCode endpoint not accepted: {exc}")
+            if load_cached_snapshot(state_path()) is not None:
+                return
+        except Exception:
+            pass
+        time.sleep(0.1)
+
+
+def _minimal_local_setup() -> int:
+    """One-confirmation setup for the normal managed-agent path."""
+
+    if not sys.stdin.isatty():
+        print("Set up Byte from an interactive terminal.", file=sys.stderr)
+        return 2
+
+    if not _opencode_setup_available():
+        print("No supported local coding agent found.")
+        print("Start OpenCode, then run byte-bot again.")
+        return 2
+
+    print("Found OpenCode.")
+    print()
+    print("Byte will monitor it locally, read-only.")
+    print("Prompts, reasoning and tool output are not collected.")
+    try:
+        answer = _local_setup_input("Continue? [Y/n]: ").strip().casefold()
+    except _LocalSetupCancelled:
+        return 0
+    if answer in {"n", "no"}:
+        return 0
+
+    cfg = config_path()
+    try:
+        target, original_bytes = _load_local_setup_base(cfg)
+        target = add_opencode_source(target)
+        _write_local_config(target, original_bytes)
+    except Exception as exc:
+        print(f"Setup failed: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        running = _ensure_background_service()
+    except Exception as exc:
+        print(f"Byte was configured but could not start in the background: {exc}", file=sys.stderr)
+        return 1
+
+    print()
+    print("✓ OpenCode connected")
+    if running:
+        print("✓ Byte is running")
+        _wait_for_snapshot()
+    return _run_tui(
+        demo=False,
+        reduced_motion=False,
+        show_mascot=True,
+        theme=None,
+    )
+
+
+def _unique_project_choice(target: dict[str, object], root: Path) -> LocalProjectChoice:
+    projects = target.get("projects")
+    if not isinstance(projects, list):
+        raise ValueError("projects must be an array")
+
+    resolved = str(root)
+    for item in projects:
+        if not isinstance(item, dict):
+            continue
+        roots = item.get("roots")
+        if isinstance(roots, list) and resolved in roots:
+            name = item.get("name")
+            raise ValueError(
+                f"Already added: {clean_text(name) if isinstance(name, str) else resolved}"
+            )
+
+    base_name = project_name(root.name or "Project")
+    existing_names = {
+        str(item.get("name", "")).casefold()
+        for item in projects
+        if isinstance(item, dict)
+    }
+    existing_ids = {
+        str(item.get("id", "")).casefold()
+        for item in projects
+        if isinstance(item, dict)
+    }
+
+    number = 1
+    while True:
+        name = base_name if number == 1 else f"{base_name} {number}"
+        stable_id = suggested_project_id(name)
+        if name.casefold() not in existing_names and stable_id.casefold() not in existing_ids:
+            return LocalProjectChoice(
+                project_id=stable_id,
+                name=name,
+                root=root,
+            )
+        number += 1
+
+
+def _add_project_path(path: str | Path) -> str:
+    """Add one project root and refresh Byte's own background collector."""
+
+    root = inspect_workspace_root(str(path))
+    cfg = config_path()
+    if not cfg.exists():
+        raise ValueError("Set up Byte first.")
+
+    was_active = _service_active()
+    if was_active:
+        stop_service()
+    try:
+        target, original_bytes = _load_local_setup_base(cfg)
+        choice = _unique_project_choice(target, root)
+        target = add_local_project(target, choice)
+        _write_local_config(target, original_bytes)
+    finally:
+        if was_active:
+            start_service()
+
+    return f"Added {clean_text(choice.name)} · {root}"
+
+
+def _telegram_tui_configured() -> bool:
+    """Report only whether Telegram's private local setup is complete."""
+
+    try:
+        cfg_path = config_path()
+        config = load_config(cfg_path)
+        if not telegram_transport_enabled(config):
+            return False
+        if not validate_private_file(configured_token_path(config, cfg_path)):
+            return False
+        state = load_json(state_path(), {})
+    except Exception:
+        return False
+
+    def valid_id(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    return all(
+        valid_id(state.get(key))
+        for key in ("chat_id", "user_id", "bot_id")
+    )
+
+
+def _setup_telegram_from_tui() -> bool:
+    """Run the existing secure Telegram setup while preserving Byte's service."""
+
+    was_active = _service_active()
+    result = 2
+    if was_active:
+        stop_service()
+    try:
+        result = _setup_telegram_guided(False)
+    finally:
+        if was_active or result == 0:
+            _ensure_background_service()
+    return result == 0 and _telegram_tui_configured()
+
+
+def _project_add(path: str) -> int:
+    try:
+        message = _add_project_path(path)
+    except Exception as exc:
+        print(f"Project not added: {exc}", file=sys.stderr)
+        return 1
+    print(message)
+    return 0
 
 
 def _setup_local_only() -> int:
@@ -314,11 +540,32 @@ def _setup_local_only() -> int:
 
     changed = False
     try:
+        has_opencode_source = any(
+            isinstance(source, dict) and source.get("adapter") == "opencode-http"
+            for source in target.get("sources", [])
+        )
+        if not has_opencode_source and _opencode_setup_available():
+            print()
+            print("OpenCode managed service detected on this machine.")
+            monitor = _local_setup_input(
+                "Monitor OpenCode automatically (read-only)? [Y/n]: "
+            ).strip().casefold()
+            if monitor not in {"n", "no"}:
+                target = add_opencode_source(target)
+                changed = True
+                print("Added to proposed setup: OpenCode (automatic local discovery)")
+
         while True:
             raw_root = _local_setup_input(
-                "Workspace folder (blank to finish, q to cancel everything): "
+                "Workspace folder (optional; blank to finish, q to cancel everything): "
             ).strip()
             if not raw_root:
+                if not changed and original_bytes is None:
+                    print(
+                        "Nothing selected yet. Byte would have nothing to monitor. "
+                        "Add a workspace, or q to cancel setup."
+                    )
+                    continue
                 break
             try:
                 root = inspect_workspace_root(raw_root)
@@ -349,13 +596,13 @@ def _setup_local_only() -> int:
             source_choice = _choose_local_source()
             command: tuple[str, ...] = ()
             journal: Path | None = None
-            opencode_url: str | None = None
+            add_opencode = False
             if source_choice in {"2", "4"}:
                 command = _prompt_exact_command()
             if source_choice in {"3", "4"}:
                 journal = _prompt_journal()
             if source_choice == "5":
-                opencode_url = _prompt_opencode_origin()
+                add_opencode = True
 
             choice = LocalProjectChoice(
                 project_id=stable_id,
@@ -366,8 +613,8 @@ def _setup_local_only() -> int:
             )
             try:
                 proposed = add_local_project(target, choice)
-                if opencode_url is not None:
-                    proposed = add_opencode_source(proposed, opencode_url)
+                if add_opencode:
+                    proposed = add_opencode_source(proposed)
                 target = proposed
             except ValueError as exc:
                 print(f"Project not added: {exc}")
@@ -1804,6 +2051,15 @@ def _run_tui(*, demo: bool, reduced_motion: bool, show_mascot: bool, theme: str 
     # Textual stays on the presentation edge; ordinary CLI startup does not import it.
     from byte_bot.tui import run_tui
 
+    show_add_project_button = False
+    telegram_configured: bool | None = None
+    if not demo:
+        try:
+            show_add_project_button = len(load_config(config_path()).projects) == 0
+        except Exception:
+            show_add_project_button = False
+        telegram_configured = _telegram_tui_configured()
+
     resolved_theme = theme or ("mono" if "NO_COLOR" in os.environ else "dark")
     return run_tui(
         snapshot,
@@ -1813,6 +2069,11 @@ def _run_tui(*, demo: bool, reduced_motion: bool, show_mascot: bool, theme: str 
         reduced_motion=reduced_motion,
         show_mascot=show_mascot,
         theme=resolved_theme,
+        project_adder=None if demo else _add_project_path,
+        show_add_project_button=show_add_project_button,
+        telegram_configured=telegram_configured,
+        telegram_status_loader=None if demo else _telegram_tui_configured,
+        telegram_setup=None if demo else _setup_telegram_from_tui,
     )
 
 
@@ -2193,45 +2454,36 @@ def _what_byte_can_see() -> None:
 
 
 def _first_launch() -> int:
-    """Friendly no-argument entry point; never enrolls or executes a source itself."""
+    """Minimal first-run entry point."""
 
     if not sys.stdin.isatty():
         print(
-            "byte-bot first launch needs an interactive terminal.\n"
-            "Try `byte-bot tui --demo`, `byte-bot setup`, or `byte-bot --help`.",
+            "byte-bot first launch needs an interactive terminal. "
+            "Try byte-bot demo or byte-bot --help.",
             file=sys.stderr,
         )
         return 2
 
     print("byte-bot")
-    print("  /\\_/\\")
+    print("  /\\\\_/\\\\")
     print(" ( o.o )")
     print("  > ^ <")
     print()
-    print("Byte watches agent work on this machine. Byte does not control it.")
+    print("Byte watches your local coding agents.")
 
     while True:
         print()
-        print("1. Set up local monitoring")
-        print("2. Try the synthetic demo")
-        print("3. What can Byte see?")
-        print("4. Open the cached dashboard")
-        print("q. Quit")
+        print("[Enter] Set up")
+        print("d       Demo")
+        print("q       Quit")
         try:
-            choice = _local_setup_input("Choose [1]: ").strip().casefold() or "1"
+            choice = _local_setup_input("> ").strip().casefold()
         except _LocalSetupCancelled:
             return 0
 
-        if choice == "1":
-            result = _setup_local_only()
-            if result == 0:
-                print()
-                print("Local setup is ready.")
-                print("Start collection with `byte-bot run` or `byte-bot service install`.")
-                print("Open the dashboard anytime with `byte-bot tui`.")
-                print("Telegram is optional later: `byte-bot setup --telegram`.")
-            return result
-        if choice == "2":
+        if choice in {"", "s", "setup"}:
+            return _minimal_local_setup()
+        if choice in {"d", "demo"}:
             result = _run_tui(
                 demo=True,
                 reduced_motion=False,
@@ -2241,19 +2493,9 @@ def _first_launch() -> int:
             if result != 0:
                 return result
             continue
-        if choice == "3":
-            _what_byte_can_see()
-            continue
-        if choice == "4":
-            return _run_tui(
-                demo=False,
-                reduced_motion=False,
-                show_mascot=True,
-                theme=None,
-            )
         if choice in {"q", "quit"}:
             return 0
-        print("Choose 1, 2, 3, 4, or q.")
+        print("Choose Enter, d, or q.")
 
 
 def _installed_version() -> str:
@@ -2300,7 +2542,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     setup = sub.add_parser(
         "setup",
-        help="guided local setup; Telegram is optional and explicit",
+        help="set up local monitoring or optional Telegram",
     )
     setup.add_argument(
         "--telegram",
@@ -2386,6 +2628,15 @@ def build_parser() -> argparse.ArgumentParser:
     agents.add_argument("--json", action="store_true", help="emit one typed JSON object")
     projects = sub.add_parser("projects", help="list configured projects")
     projects.add_argument("--json", action="store_true", help="emit one typed JSON object")
+    project = sub.add_parser("project", help="manage local project grouping")
+    project_actions = project.add_subparsers(dest="project_command", required=True)
+    project_add = project_actions.add_parser("add", help="add a project folder")
+    project_add.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="project folder; defaults to the current directory",
+    )
     demo = sub.add_parser(
         "demo",
         help="show deterministic synthetic status without reading real projects",
@@ -2396,7 +2647,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="show one synthetic scenario instead of the complete storyboard",
     )
     demo.add_argument("--json", action="store_true", help="emit deterministic demo JSON")
-    tui = sub.add_parser("tui", help="open the modern cached read-only terminal interface")
+    tui = sub.add_parser("tui", help="open the local terminal dashboard")
     tui.add_argument(
         "--demo",
         action="store_true",
@@ -2424,8 +2675,38 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        migrate_legacy_opencode_auth()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"Byte could not migrate obsolete OpenCode credential state: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        migrate_matching_opencode_base_url()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"Byte could not migrate matching OpenCode managed-service config: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
     arguments = sys.argv[1:] if argv is None else argv
     if not arguments:
+        if config_path().exists():
+            try:
+                _ensure_background_service()
+                _wait_for_snapshot()
+            except Exception:
+                pass
+            return _run_tui(
+                demo=False,
+                reduced_motion=False,
+                show_mascot=True,
+                theme=None,
+            )
         return _first_launch()
     args = build_parser().parse_args(arguments)
     if args.command == "setup":
@@ -2449,7 +2730,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.telegram or args.re_pair:
             return _setup_telegram_guided(args.re_pair)
-        return _setup_local_only()
+        return _minimal_local_setup()
     if args.command == "discover":
         return _discover_local(
             args.roots,
@@ -2496,6 +2777,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "projects":
         return _render_local_projects(json_output=args.json)
+    if args.command == "project":
+        if args.project_command == "add":
+            return _project_add(args.path)
+        return 2
     if args.command == "demo":
         return _demo(json_output=args.json, scenario=args.scenario)
     if args.command == "tui":

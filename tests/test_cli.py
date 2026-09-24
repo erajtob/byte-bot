@@ -4,18 +4,84 @@ import contextlib
 import io
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import byte_bot.cli as cli
 from byte_bot.cli import (
     _live,
     _resolve_snapshot_project_id,
     _self_update,
     _style_terminal_status,
     build_parser,
+    main,
 )
 from byte_bot.config import Config, ProjectConfig
 from byte_bot.model import Machine, Project, Snapshot
 from byte_bot.updater import UpdateError, UpdateResult
+
+
+class TuiTelegramCliTests(unittest.TestCase):
+    def test_tui_telegram_status_requires_enabled_transport_pair_and_private_token(self) -> None:
+        fake_config = Mock()
+        with (
+            patch.object(cli, "load_config", return_value=fake_config),
+            patch.object(cli, "telegram_transport_enabled", return_value=True),
+            patch.object(cli, "configured_token_path", return_value=Path("/tmp/token")),
+            patch.object(cli, "validate_private_file", return_value=True),
+            patch.object(
+                cli,
+                "load_json",
+                return_value={"chat_id": 1, "user_id": 2, "bot_id": 3},
+            ),
+        ):
+            self.assertTrue(cli._telegram_tui_configured())
+
+        with (
+            patch.object(cli, "load_config", return_value=fake_config),
+            patch.object(cli, "telegram_transport_enabled", return_value=False),
+        ):
+            self.assertFalse(cli._telegram_tui_configured())
+
+    def test_tui_telegram_setup_stops_and_restores_active_byte_service(self) -> None:
+        calls: list[str] = []
+        with (
+            patch.object(cli, "_service_active", return_value=True),
+            patch.object(cli, "stop_service", side_effect=lambda: calls.append("stop")),
+            patch.object(
+                cli,
+                "_setup_telegram_guided",
+                side_effect=lambda repair: calls.append(f"setup:{repair}") or 0,
+            ),
+            patch.object(
+                cli,
+                "_ensure_background_service",
+                side_effect=lambda: calls.append("start") or True,
+            ),
+            patch.object(cli, "_telegram_tui_configured", return_value=True),
+        ):
+            self.assertTrue(cli._setup_telegram_from_tui())
+
+        self.assertEqual(calls, ["stop", "setup:False", "start"])
+
+    def test_tui_telegram_cancel_restores_previously_active_service(self) -> None:
+        calls: list[str] = []
+        with (
+            patch.object(cli, "_service_active", return_value=True),
+            patch.object(cli, "stop_service", side_effect=lambda: calls.append("stop")),
+            patch.object(
+                cli,
+                "_setup_telegram_guided",
+                side_effect=lambda repair: calls.append(f"setup:{repair}") or 2,
+            ),
+            patch.object(
+                cli,
+                "_ensure_background_service",
+                side_effect=lambda: calls.append("start") or True,
+            ),
+        ):
+            self.assertFalse(cli._setup_telegram_from_tui())
+
+        self.assertEqual(calls, ["stop", "setup:False", "start"])
 
 
 class CliTests(unittest.TestCase):
@@ -28,6 +94,31 @@ class CliTests(unittest.TestCase):
             build_parser().parse_args(["--version"])
         self.assertEqual(caught.exception.code, 0)
         self.assertRegex(output.getvalue(), r"^byte-bot [0-9]+\.[0-9]+\.[0-9]+")
+
+    def test_main_runs_legacy_opencode_cleanup_before_version(self) -> None:
+        output = io.StringIO()
+        with (
+            patch("byte_bot.cli.migrate_legacy_opencode_auth") as migrate,
+            patch("sys.stdout", output),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            main(["--version"])
+        self.assertEqual(caught.exception.code, 0)
+        migrate.assert_called_once_with()
+        self.assertRegex(output.getvalue(), r"^byte-bot [0-9]+\.[0-9]+\.[0-9]+")
+
+    def test_main_stops_when_legacy_opencode_cleanup_is_unsafe(self) -> None:
+        error = io.StringIO()
+        with (
+            patch(
+                "byte_bot.cli.migrate_legacy_opencode_auth",
+                side_effect=ValueError("unsafe legacy credential fixture"),
+            ),
+            contextlib.redirect_stderr(error),
+        ):
+            self.assertEqual(main(["--version"]), 1)
+        self.assertIn("could not migrate obsolete OpenCode credential state", error.getvalue())
+        self.assertIn("unsafe legacy credential fixture", error.getvalue())
 
     def test_live_subcommand_defaults_to_two_seconds(self) -> None:
         args = build_parser().parse_args(["live"])

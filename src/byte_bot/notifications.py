@@ -112,6 +112,69 @@ def should_notify(transition: Transition) -> bool:
     return notification_eligibility(transition).eligible
 
 
+def project_notification_transitions(
+    transitions: tuple[Transition, ...],
+    *,
+    allowed_projects: frozenset[str],
+    unassigned_project_id: str,
+) -> tuple[Transition, ...]:
+    """Project semantic transitions into the safe Telegram notification scope.
+
+    Configured/allowlisted projects retain their project id. The synthetic local
+    unassigned project is never remotely selectable; only intervention-worthy
+    transitions are admitted and their project id is erased before queueing.
+
+    If one observation reports both a session entering BLOCKED and an explicit
+    blocker for that same session, keep the explicit blocker only. This avoids
+    two pushes for one human intervention while preserving BLOCKED as a fallback
+    for sources that do not emit blocker objects.
+    """
+
+    blocker_sessions = {
+        transition.related_entity_id
+        for transition in transitions
+        if transition.kind is TransitionKind.BLOCKER_OPENED
+        and transition.related_entity_id is not None
+    }
+
+    projected: list[Transition] = []
+    for transition in transitions:
+        if (
+            transition.kind is TransitionKind.LIFECYCLE_CHANGED
+            and transition.after == Lifecycle.BLOCKED.value
+            and transition.entity_id in blocker_sessions
+        ):
+            continue
+
+        if transition.project_id is None or transition.project_id in allowed_projects:
+            projected.append(transition)
+            continue
+
+        if transition.project_id != unassigned_project_id:
+            continue
+
+        unassigned_intervention = (
+            transition.kind
+            in {
+                TransitionKind.BLOCKER_OPENED,
+                TransitionKind.BLOCKER_RESOLVED,
+            }
+            or (
+                transition.kind is TransitionKind.LIFECYCLE_CHANGED
+                and transition.after
+                in {
+                    Lifecycle.BLOCKED.value,
+                    Lifecycle.FAILED.value,
+                    Lifecycle.READY.value,
+                }
+            )
+        )
+        if unassigned_intervention:
+            projected.append(replace(transition, project_id=None))
+
+    return tuple(projected)
+
+
 class DeliveryState(StrEnum):
     PENDING = "pending"
     UNCERTAIN = "uncertain"
@@ -961,9 +1024,23 @@ def _notification_headline(item: NotificationItem) -> str:
 
     if item.category is NotificationCategory.BLOCKER:
         if kind == TransitionKind.BLOCKER_RESOLVED.value:
-            return "✅ Blocker cleared"
-        return "🚨 Byte needs you"
+            return (
+                "✅ Unassigned blocker cleared"
+                if item.project_id is None
+                else "✅ Blocker cleared"
+            )
+        return (
+            "🚨 Unassigned agent needs you"
+            if item.project_id is None
+            else "🚨 Byte needs you"
+        )
     if item.category is NotificationCategory.LIFECYCLE:
+        if item.project_id is None:
+            return {
+                Lifecycle.READY.value: "🟣 Unassigned agent needs you",
+                Lifecycle.BLOCKED.value: "🚨 Unassigned agent needs you",
+                Lifecycle.FAILED.value: "🔴 Unassigned agent failed",
+            }.get(after, "🐾 Agent update")
         return {
             Lifecycle.READY.value: "🟣 Byte needs you",
             Lifecycle.BLOCKED.value: "🚨 Byte needs you",
