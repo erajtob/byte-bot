@@ -40,6 +40,7 @@ from byte_bot.config import (
     configured_token_path,
     load_config,
     migrate_legacy_opencode_auth,
+    migrate_matching_opencode_base_url,
     parse_config,
     require_secret_storage_supported,
     state_path,
@@ -2679,6 +2680,15 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, RuntimeError, ValueError) as exc:
         print(
             f"Byte could not migrate obsolete OpenCode credential state: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        migrate_matching_opencode_base_url()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"Byte could not migrate matching OpenCode managed-service config: {exc}",
             file=sys.stderr,
         )
         return 1

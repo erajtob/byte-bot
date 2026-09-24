@@ -14,6 +14,10 @@ from byte_bot.adapters.codex_exec_jsonl import (
     SUPPORTED_VERSION as CODEX_SUPPORTED_VERSION,
 )
 from byte_bot.adapters.opencode_http import normalize_loopback_origin
+from byte_bot.adapters.opencode_service import (
+    OpenCodeServiceDiscoveryError,
+    discover_managed_services,
+)
 from byte_bot.storage import (
     CONFIG_MAX_BYTES,
     remove_private_file,
@@ -1105,6 +1109,92 @@ def migrate_legacy_opencode_auth(
         )
     removed = remove_private_file(legacy_secret) if secret_exists else False
     return changed or removed
+
+
+def migrate_matching_opencode_base_url(
+    path: Path | None = None,
+    *,
+    allow_absolute_token_file: bool = False,
+) -> bool:
+    """Move a matching explicit OpenCode V2 URL to managed local discovery.
+
+    This is deliberately opportunistic. A fixed loopback URL is removed only
+    when a safely validated same-user managed-service registration advertises
+    the exact same normalized origin. Explicit V1/custom endpoints remain
+    untouched when no matching managed registration is available.
+    """
+
+    config_file = config_path() if path is None else Path(path)
+    if not config_file.exists():
+        return False
+
+    raw = _read_config_object(config_file)
+    if raw.get("schema", SCHEMA_V1) != SCHEMA_V2:
+        return False
+    sources = raw.get("sources")
+    if not isinstance(sources, list):
+        return False
+
+    candidates = [
+        item
+        for item in sources
+        if isinstance(item, dict)
+        and item.get("adapter") == "opencode-http"
+        and "password_file" not in item
+        and isinstance(item.get("base_url"), str)
+    ]
+    if not candidates:
+        return False
+
+    try:
+        endpoints = discover_managed_services()
+    except (OpenCodeServiceDiscoveryError, OSError, ValueError):
+        return False
+    if not endpoints:
+        return False
+
+    managed_origins: set[str] = set()
+    for endpoint in endpoints:
+        try:
+            managed_origins.add(normalize_loopback_origin(endpoint.url))
+        except ValueError:
+            continue
+    if not managed_origins:
+        return False
+
+    changed = False
+    projected_sources: list[Any] = []
+    for item in sources:
+        if (
+            isinstance(item, dict)
+            and item.get("adapter") == "opencode-http"
+            and "password_file" not in item
+            and isinstance(item.get("base_url"), str)
+        ):
+            try:
+                configured_origin = normalize_loopback_origin(item["base_url"])
+            except ValueError:
+                projected_sources.append(item)
+                continue
+            if configured_origin in managed_origins:
+                migrated = dict(item)
+                migrated.pop("base_url", None)
+                projected_sources.append(migrated)
+                changed = True
+                continue
+        projected_sources.append(item)
+
+    if not changed:
+        return False
+
+    projected = dict(raw)
+    projected["sources"] = projected_sources
+    parse_config(
+        projected,
+        allow_absolute_token_file=allow_absolute_token_file,
+    )
+    write_private_json(config_file, projected)
+    return True
 
 
 def parse_config(
